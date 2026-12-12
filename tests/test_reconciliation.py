@@ -5,10 +5,13 @@ Seed 10,000 transfers, then corrupt the data directly in the database:
 The job must report exactly those three problems and nothing else.
 
 Each corruption shows up in every check that it genuinely breaks:
-  (a) entry amount on wallet W1 of transfer T1 -> transfer_balance[T1], stored_balance[W1]
-  (b) credit of transfer T2 on wallet W2 deleted -> transfer_balance[T2], stored_balance[W2]
+  (a) entry amount on wallet W1 of transfer T1 -> transfer_balance[T1], stored_balance[W1],
+                                                  entries_match_transfer[T1] (credit no longer = amount)
+  (b) credit of transfer T2 on wallet W2 deleted -> transfer_balance[T2], stored_balance[W2],
+                                                  entries_match_transfer[T2] (one entry, not two)
   (c) stored balance of wallet W3 changed        -> stored_balance[W3]
   (a)+(b) together also unbalance the whole ledger -> one total_balance row.
+That is 8 rows. (Before migration 004 added entries_match_transfer it was 6.)
 The test asserts that set exactly: no other transfer, account or check appears.
 """
 import asyncio
@@ -70,8 +73,9 @@ async def test_reports_exactly_the_three_corruptions(recon_pool):
         ("total_balance", None),
         ("transfer_balance", t1), ("transfer_balance", t2),
         ("stored_balance", w1), ("stored_balance", w2), ("stored_balance", w3),
+        ("entries_match_transfer", t1), ("entries_match_transfer", t2),
     }
-    assert result["mismatch_count"] == 6
+    assert result["mismatch_count"] == 8
 
     by_key = {(m["check_name"], m["entity_id"]): m for m in result["mismatches"]}
     assert by_key[("stored_balance", w3)]["actual"] - by_key[("stored_balance", w3)]["expected"] == 12345
@@ -81,7 +85,7 @@ async def test_reports_exactly_the_three_corruptions(recon_pool):
     run_row = await recon_pool.fetchrow("SELECT * FROM reconciliation_runs WHERE id = $1", result["id"])
     assert run_row["status"] == "failed" and run_row["finished_at"] is not None
     assert await recon_pool.fetchval(
-        "SELECT count(*) FROM reconciliation_mismatches WHERE run_id = $1", result["id"]) == 6
+        "SELECT count(*) FROM reconciliation_mismatches WHERE run_id = $1", result["id"]) == 8
 
     # The job reports but never fixes: data is still corrupted afterwards.
     assert await recon_pool.fetchval("SELECT count(*) FROM ledger_entries WHERE id = $1", e2) == 0

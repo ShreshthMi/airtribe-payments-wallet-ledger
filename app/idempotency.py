@@ -17,12 +17,19 @@ The flow, all inside ONE database transaction:
 If two requests with the same key arrive at the same instant, the second
 INSERT blocks on the unique index until the first commits, then sees the
 conflict and replays. Unexpected errors (5xx) roll everything back, key
-included, so the client can safely retry.
+included, so the client can safely retry. So do *transient* errors
+(ApiError.retryable: JOB_ALREADY_RUNNING, SERVICE_BUSY, ...): they describe a
+passing condition, not an answer, so they are never saved under the key.
+
+Long admin jobs (reconciliation, flag explanations) use run_idempotent_detached
+instead: the key is claimed and committed first, the pooled connection is given
+back while the job runs on its own dedicated connections, and the response is
+saved afterwards. A retry that arrives meanwhile gets 409 IDEMPOTENCY_IN_PROGRESS.
 """
 import hashlib
 import json
 import uuid
-from typing import Awaitable, Callable
+from typing import Any, Awaitable, Callable
 
 import asyncpg
 from fastapi import Request
@@ -32,6 +39,7 @@ from app import db
 from app.errors import ApiError
 
 Handler = Callable[[asyncpg.Connection], Awaitable[tuple[int, dict, int | None]]]
+Job = Callable[[], Awaitable[tuple[int, Any]]]
 
 
 def request_hash(method: str, path: str, body: dict) -> str:
@@ -58,59 +66,77 @@ def error_body(exc: ApiError, request_id: str) -> dict:
     return {"code": exc.code, "message": exc.message, "request_id": request_id}
 
 
+CLAIM_SQL = """INSERT INTO idempotency_keys
+                   (user_id, idempotency_key, request_method, request_path, request_hash, status)
+               VALUES ($1, $2, $3, $4, $5, 'in_progress')
+               ON CONFLICT ON CONSTRAINT idempotency_keys_user_key DO NOTHING
+               RETURNING id"""
+
+SAVE_SQL = """UPDATE idempotency_keys
+                 SET status = 'completed', response_code = $2, response_body = $3::text::json,
+                     transfer_id = $4, completed_at = now()
+               WHERE id = $1"""
+
+
+async def _claim(conn: asyncpg.Connection, request: Request, user_id: int | None, key: uuid.UUID,
+                 req_hash: str) -> int | None:
+    """Insert the key row. None means the key was seen before."""
+    try:
+        return await conn.fetchval(CLAIM_SQL, user_id, key, request.method, request.url.path, req_hash)
+    except asyncpg.ForeignKeyViolationError:
+        # idempotency_keys.user_id references users: the caller does not exist.
+        raise ApiError(404, "USER_NOT_FOUND", f"User {user_id} not found") from None
+
+
+async def _replay(conn: asyncpg.Connection, user_id: int | None, key: uuid.UUID, req_hash: str) -> Response:
+    prior = await conn.fetchrow(
+        """SELECT request_hash, status, response_code, response_body::text AS response_body
+             FROM idempotency_keys
+            WHERE user_id IS NOT DISTINCT FROM $1 AND idempotency_key = $2""",
+        user_id, key,
+    )
+    if prior is None:
+        # The first attempt failed with a transient error and gave the key back just now.
+        raise ApiError(409, "IDEMPOTENCY_IN_PROGRESS", "The original request is still being processed; retry")
+    if prior["request_hash"] != req_hash:
+        raise ApiError(
+            422, "IDEMPOTENCY_KEY_REUSED",
+            "This Idempotency-Key was already used with a different request body",
+        )
+    if prior["status"] != "completed":  # a detached job is still running under this key
+        raise ApiError(409, "IDEMPOTENCY_IN_PROGRESS", "The original request is still being processed")
+    return Response(
+        prior["response_body"], status_code=prior["response_code"],
+        media_type="application/json", headers={"Idempotent-Replayed": "true"},
+    )
+
+
 async def run_idempotent(request: Request, user_id: int | None, body: dict, handler: Handler) -> Response:
     key = parse_key(request)
     req_hash = request_hash(request.method, request.url.path, body)
     request_id = request.state.request_id
 
-    async with db.pool().acquire() as conn:
+    async with db.acquire() as conn:
         await conn.execute("BEGIN ISOLATION LEVEL READ COMMITTED")
         try:
-            key_row_id = await conn.fetchval(
-                """INSERT INTO idempotency_keys
-                       (user_id, idempotency_key, request_method, request_path, request_hash, status)
-                   VALUES ($1, $2, $3, $4, $5, 'in_progress')
-                   ON CONFLICT ON CONSTRAINT idempotency_keys_user_key DO NOTHING
-                   RETURNING id""",
-                user_id, key, request.method, request.url.path, req_hash,
-            )
+            key_row_id = await _claim(conn, request, user_id, key, req_hash)
 
             if key_row_id is None:
                 # Seen before. Nothing of ours to keep in this transaction.
                 await conn.execute("ROLLBACK")
-                prior = await conn.fetchrow(
-                    """SELECT request_hash, status, response_code, response_body::text AS response_body
-                         FROM idempotency_keys
-                        WHERE user_id IS NOT DISTINCT FROM $1 AND idempotency_key = $2""",
-                    user_id, key,
-                )
-                if prior["request_hash"] != req_hash:
-                    raise ApiError(
-                        422, "IDEMPOTENCY_KEY_REUSED",
-                        "This Idempotency-Key was already used with a different request body",
-                    )
-                if prior["status"] != "completed":  # cannot normally happen: key and response commit together
-                    raise ApiError(409, "IDEMPOTENCY_IN_PROGRESS", "The original request is still being processed")
-                return Response(
-                    prior["response_body"], status_code=prior["response_code"],
-                    media_type="application/json", headers={"Idempotent-Replayed": "true"},
-                )
+                return await _replay(conn, user_id, key, req_hash)
 
             await conn.execute("SAVEPOINT handler")
             try:
                 status, payload, transfer_id = await handler(conn)
             except ApiError as exc:
+                if exc.retryable:
+                    raise  # outer handler rolls back the key too: a retry runs again
                 await conn.execute("ROLLBACK TO SAVEPOINT handler")
                 status, payload, transfer_id = exc.status, error_body(exc, request_id), None
 
             body_text = render(payload)
-            await conn.execute(
-                """UPDATE idempotency_keys
-                      SET status = 'completed', response_code = $2, response_body = $3::text::json,
-                          transfer_id = $4, completed_at = now()
-                    WHERE id = $1""",
-                key_row_id, status, body_text, transfer_id,
-            )
+            await conn.execute(SAVE_SQL, key_row_id, status, body_text, transfer_id)
             await conn.execute("COMMIT")
         except BaseException:
             if conn.is_in_transaction():
@@ -118,3 +144,36 @@ async def run_idempotent(request: Request, user_id: int | None, body: dict, hand
             raise
 
     return Response(body_text, status_code=status, media_type="application/json")
+
+
+async def run_idempotent_detached(request: Request, user_id: int | None, body: dict, job: Job) -> Response:
+    """For long jobs: hold no pooled connection and no transaction while the job runs."""
+    key = parse_key(request)
+    req_hash = request_hash(request.method, request.url.path, body)
+    request_id = request.state.request_id
+
+    async with db.acquire() as conn:
+        key_row_id = await _claim(conn, request, user_id, key, req_hash)   # autocommit: visible at once
+        if key_row_id is None:
+            return await _replay(conn, user_id, key, req_hash)
+
+    try:
+        status, payload = await job()
+    except ApiError as exc:
+        if exc.retryable:
+            await _forget(key_row_id)
+            raise
+        status, payload = exc.status, error_body(exc, request_id)
+    except BaseException:
+        await _forget(key_row_id)
+        raise
+
+    body_text = render(payload)
+    async with db.acquire() as conn:
+        await conn.execute(SAVE_SQL, key_row_id, status, body_text, None)
+    return Response(body_text, status_code=status, media_type="application/json")
+
+
+async def _forget(key_row_id: int) -> None:
+    async with db.acquire() as conn:
+        await conn.execute("DELETE FROM idempotency_keys WHERE id = $1 AND status = 'in_progress'", key_row_id)

@@ -7,19 +7,25 @@ import json
 import uuid
 from contextlib import asynccontextmanager
 from datetime import datetime
+from typing import Annotated
 
-from fastapi import FastAPI, Header, Query, Request
+import asyncpg
+from fastapi import FastAPI, Header, Path, Query, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
-from pydantic import BaseModel, ConfigDict, Field, StrictInt
+from pydantic import BaseModel, ConfigDict, Field, StrictInt, field_validator
 
 from app import config, db, flag_explainer, ledger, reconciliation, statement_qa
 from app.errors import ApiError, forbidden, not_found
-from app.idempotency import error_body, run_idempotent
+from app.idempotency import error_body, run_idempotent, run_idempotent_detached
 from app.llm import get_llm
 
 MAX_AMOUNT = 10**12  # sanity cap: 10^12 paise = Rs 1,000 crore
+INT64_MAX = 2**63 - 1  # every id is a Postgres BIGINT
+MAX_OFFSET = 10_000    # deeper pages: use the cursor (docs/performance.md)
+
+Id = Annotated[int, Path(ge=1, le=INT64_MAX)]
 
 
 @asynccontextmanager
@@ -61,6 +67,13 @@ async def validation_error_handler(request: Request, exc: RequestValidationError
     return JSONResponse({"code": "VALIDATION_ERROR", "message": msg, "request_id": request.state.request_id}, status_code=400)
 
 
+@app.exception_handler(asyncpg.DataError)                    # SQLSTATE class 22, e.g. a NUL byte in text
+@app.exception_handler(asyncpg.exceptions._base.DataError)  # client side, e.g. an int beyond BIGINT
+async def data_error_handler(request: Request, exc: Exception):
+    return JSONResponse({"code": "VALIDATION_ERROR", "message": "A value in the request is out of range or not allowed",
+                         "request_id": request.state.request_id}, status_code=400)
+
+
 @app.exception_handler(Exception)
 async def unhandled_error_handler(request: Request, exc: Exception):
     return JSONResponse(
@@ -74,7 +87,7 @@ async def unhandled_error_handler(request: Request, exc: Exception):
 # Auth helpers
 # --------------------------------------------------------------------------
 def caller(x_user_id: str | None) -> int:
-    if not x_user_id or not x_user_id.isdigit():
+    if not x_user_id or not (x_user_id.isascii() and x_user_id.isdigit()) or not 1 <= int(x_user_id) <= INT64_MAX:
         raise ApiError(401, "UNAUTHENTICATED", "Send X-User-Id")
     return int(x_user_id)
 
@@ -103,6 +116,14 @@ async def wallet_for_caller(conn, wallet_id: int, user_id: int):
 class Strict(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
+    @field_validator("*")
+    @classmethod
+    def no_nul_bytes(cls, v):
+        # Postgres text cannot hold U+0000; refuse it here instead of failing in the database.
+        if isinstance(v, str) and "\x00" in v:
+            raise ValueError("must not contain NUL characters")
+        return v
+
 
 class CreateUser(Strict):
     name: str = Field(min_length=1, max_length=200)
@@ -119,8 +140,8 @@ class Amount(Strict):
 
 
 class CreateTransfer(Strict):
-    from_wallet_id: StrictInt
-    to_wallet_id: StrictInt
+    from_wallet_id: StrictInt = Field(ge=1, le=INT64_MAX)
+    to_wallet_id: StrictInt = Field(ge=1, le=INT64_MAX)
     amount: StrictInt = Field(gt=0, le=MAX_AMOUNT)
     note: str | None = Field(default=None, max_length=280)
 
@@ -142,7 +163,8 @@ class KycUpdate(Strict):
 # --------------------------------------------------------------------------
 @app.get("/health")
 async def health():
-    await db.pool().fetchval("SELECT 1")
+    async with db.acquire() as conn:
+        await conn.fetchval("SELECT 1")
     return {"status": "ok"}
 
 
@@ -164,28 +186,32 @@ async def create_user(body: CreateUser, request: Request):
         )
         if exists:
             raise ApiError(409, "USER_EXISTS", "A user with this email or phone already exists")
-        row = await conn.fetchrow(
-            """INSERT INTO users (name, email, phone) VALUES ($1, $2, $3)
-               RETURNING id, name, email, phone, kyc_status, created_at""",
-            body.name, body.email, body.phone,
-        )
+        try:
+            row = await conn.fetchrow(
+                """INSERT INTO users (name, email, phone) VALUES ($1, $2, $3)
+                   RETURNING id, name, email, phone, kyc_status, created_at""",
+                body.name, body.email, body.phone,
+            )
+        except asyncpg.UniqueViolationError:  # lost a race with a concurrent sign-up
+            raise ApiError(409, "USER_EXISTS", "A user with this email or phone already exists") from None
         return 201, _user_json(row), None
 
     return await run_idempotent(request, None, body.model_dump(), handler)
 
 
 @app.get("/users/{user_id}")
-async def get_user(user_id: int, x_user_id: str | None = Header(None)):
+async def get_user(user_id: Id, x_user_id: str | None = Header(None)):
     if caller(x_user_id) != user_id:
         raise forbidden()
-    row = await db.pool().fetchrow("SELECT * FROM users WHERE id = $1", user_id)
+    async with db.acquire() as conn:
+        row = await conn.fetchrow("SELECT * FROM users WHERE id = $1", user_id)
     if row is None:
         raise not_found("User")
     return _user_json(row)
 
 
 @app.post("/admin/users/{user_id}/kyc")
-async def set_kyc(user_id: int, body: KycUpdate, request: Request,
+async def set_kyc(user_id: Id, body: KycUpdate, request: Request,
                   x_admin_token: str | None = Header(None), x_admin_id: str | None = Header(None)):
     admin(x_admin_token, x_admin_id)
 
@@ -201,7 +227,7 @@ async def set_kyc(user_id: int, body: KycUpdate, request: Request,
 
 
 @app.post("/users/{user_id}/wallets", status_code=201)
-async def create_wallet(user_id: int, body: CreateWallet, request: Request, x_user_id: str | None = Header(None)):
+async def create_wallet(user_id: Id, body: CreateWallet, request: Request, x_user_id: str | None = Header(None)):
     if caller(x_user_id) != user_id:
         raise forbidden()
 
@@ -224,20 +250,21 @@ async def create_wallet(user_id: int, body: CreateWallet, request: Request, x_us
 
 
 @app.get("/users/{user_id}/wallets")
-async def list_wallets(user_id: int, x_user_id: str | None = Header(None)):
+async def list_wallets(user_id: Id, x_user_id: str | None = Header(None)):
     if caller(x_user_id) != user_id:
         raise forbidden()
-    rows = await db.pool().fetch(
-        """SELECT id, user_id, name, currency, balance, status, created_at
-             FROM accounts WHERE user_id = $1 ORDER BY id""",
-        user_id,
-    )
+    async with db.acquire() as conn:
+        rows = await conn.fetch(
+            """SELECT id, user_id, name, currency, balance, status, created_at
+                 FROM accounts WHERE user_id = $1 ORDER BY id""",
+            user_id,
+        )
     return {"wallets": [_wallet_json(r) for r in rows]}
 
 
 @app.get("/wallets/{wallet_id}/balance")
-async def get_balance(wallet_id: int, x_user_id: str | None = Header(None)):
-    async with db.pool().acquire() as conn:
+async def get_balance(wallet_id: Id, x_user_id: str | None = Header(None)):
+    async with db.acquire() as conn:
         w = await wallet_for_caller(conn, wallet_id, caller(x_user_id))
     return {"wallet_id": w["id"], "balance": w["balance"], "currency": w["currency"]}
 
@@ -249,9 +276,12 @@ def _encode_cursor(created_at: datetime, entry_id: int) -> str:
 def _decode_cursor(cursor: str) -> tuple[datetime, int]:
     try:
         ts, entry_id = json.loads(base64.urlsafe_b64decode(cursor.encode()))
-        return datetime.fromisoformat(ts), int(entry_id)
+        c_ts, c_id = datetime.fromisoformat(ts), int(entry_id)
     except Exception:
         raise ApiError(400, "INVALID_CURSOR", "cursor is not valid") from None
+    if not 1 <= c_id <= INT64_MAX or c_ts.tzinfo is None:
+        raise ApiError(400, "INVALID_CURSOR", "cursor is not valid")
+    return c_ts, c_id
 
 
 STATEMENT_COLUMNS = """
@@ -263,13 +293,13 @@ SELECT e.id, e.transfer_id, e.direction, e.amount, e.created_at,
 
 @app.get("/wallets/{wallet_id}/statement")
 async def statement(
-    wallet_id: int,
+    wallet_id: Id,
     limit: int = Query(20, ge=1, le=100),
-    offset: int = Query(0, ge=0),
+    offset: int = Query(0, ge=0, le=MAX_OFFSET),
     cursor: str | None = None,
     x_user_id: str | None = Header(None),
 ):
-    async with db.pool().acquire() as conn:
+    async with db.acquire() as conn:
         await wallet_for_caller(conn, wallet_id, caller(x_user_id))
         if cursor:
             # Keyset pagination: seeks straight into the (account_id, created_at DESC, id DESC) index.
@@ -305,7 +335,7 @@ async def statement(
 # Money movement (every one goes through run_idempotent -> app.ledger)
 # --------------------------------------------------------------------------
 @app.post("/wallets/{wallet_id}/topup", status_code=201)
-async def topup(wallet_id: int, body: Amount, request: Request, x_user_id: str | None = Header(None)):
+async def topup(wallet_id: Id, body: Amount, request: Request, x_user_id: str | None = Header(None)):
     user_id = caller(x_user_id)
     return await run_idempotent(
         request, user_id, body.model_dump(),
@@ -314,7 +344,7 @@ async def topup(wallet_id: int, body: Amount, request: Request, x_user_id: str |
 
 
 @app.post("/wallets/{wallet_id}/withdraw", status_code=201)
-async def withdraw(wallet_id: int, body: Amount, request: Request, x_user_id: str | None = Header(None)):
+async def withdraw(wallet_id: Id, body: Amount, request: Request, x_user_id: str | None = Header(None)):
     user_id = caller(x_user_id)
     return await run_idempotent(
         request, user_id, body.model_dump(),
@@ -335,16 +365,16 @@ async def create_transfer(body: CreateTransfer, request: Request, x_user_id: str
 
 
 @app.post("/transfers/{transfer_id}/cancel")
-async def cancel_transfer(transfer_id: int, request: Request, x_user_id: str | None = Header(None)):
+async def cancel_transfer(transfer_id: Id, request: Request, x_user_id: str | None = Header(None)):
     user_id = caller(x_user_id)
     return await run_idempotent(request, user_id, {"transfer_id": transfer_id},
                                 lambda conn: ledger.cancel_held(conn, transfer_id=transfer_id, user_id=user_id))
 
 
 @app.get("/transfers/{transfer_id}")
-async def get_transfer(transfer_id: int, x_user_id: str | None = Header(None),
+async def get_transfer(transfer_id: Id, x_user_id: str | None = Header(None),
                        x_admin_token: str | None = Header(None)):
-    async with db.pool().acquire() as conn:
+    async with db.acquire() as conn:
         t = await conn.fetchrow(
             """SELECT t.id, fa.user_id AS from_user, ta.user_id AS to_user
                  FROM transfers t
@@ -355,8 +385,11 @@ async def get_transfer(transfer_id: int, x_user_id: str | None = Header(None),
         )
         if t is None:
             raise not_found("Transfer")
-        if x_admin_token != config.ADMIN_TOKEN and caller(x_user_id) not in (t["from_user"], t["to_user"]):
+        is_admin = x_admin_token == config.ADMIN_TOKEN
+        viewer = None if is_admin else caller(x_user_id)
+        if not is_admin and viewer not in (t["from_user"], t["to_user"]):
             raise forbidden()
+        is_sender = viewer is not None and viewer == t["from_user"]
         view = await ledger.transfer_view(conn, transfer_id)
         view["entries"] = [dict(r) for r in await conn.fetch(
             "SELECT id, account_id, direction, amount FROM ledger_entries WHERE transfer_id = $1 ORDER BY id",
@@ -365,6 +398,11 @@ async def get_transfer(transfer_id: int, x_user_id: str | None = Header(None),
             {**dict(r), "changed_at": r["changed_at"].isoformat()} for r in await conn.fetch(
                 """SELECT from_status, to_status, changed_by, reason, changed_at
                      FROM transfer_status_changes WHERE transfer_id = $1 ORDER BY id""", transfer_id)]
+    if not (is_admin or is_sender):
+        # The receiver sees what happened to the money, not why the sender was reviewed or by whom.
+        view["risk_flags"] = []
+        view["status_history"] = [{"to_status": h["to_status"], "changed_at": h["changed_at"]}
+                                  for h in view["status_history"]]
     return view
 
 
@@ -372,7 +410,7 @@ async def get_transfer(transfer_id: int, x_user_id: str | None = Header(None),
 # Statement Q&A
 # --------------------------------------------------------------------------
 @app.post("/users/{user_id}/statement/ask")
-async def ask(user_id: int, body: Question, request: Request, x_user_id: str | None = Header(None)):
+async def ask(user_id: Id, body: Question, request: Request, x_user_id: str | None = Header(None)):
     if caller(x_user_id) != user_id:
         raise forbidden()  # you can only ask about your own statement
 
@@ -386,10 +424,12 @@ async def ask(user_id: int, body: Question, request: Request, x_user_id: str | N
 # Admin
 # --------------------------------------------------------------------------
 @app.get("/admin/transfers")
-async def admin_list_transfers(status: str = Query("held"), limit: int = Query(50, le=200),
+async def admin_list_transfers(status: str = Query("held", pattern="^(held|completed|rejected|reversed)$"),
+                               limit: int = Query(50, ge=1, le=200),
                                x_admin_token: str | None = Header(None), x_admin_id: str | None = Header(None)):
     admin(x_admin_token, x_admin_id)
-    rows = await db.pool().fetch(
+    async with db.acquire() as conn:
+        rows = await conn.fetch(
         """SELECT t.id, t.type, t.status, t.amount, t.from_account_id, t.to_account_id, t.note, t.created_at,
                   COALESCE(array_agg(r.code) FILTER (WHERE r.code IS NOT NULL), '{}') AS rules
              FROM transfers t
@@ -399,13 +439,13 @@ async def admin_list_transfers(status: str = Query("held"), limit: int = Query(5
             GROUP BY t.id
             ORDER BY t.created_at
             LIMIT $2""",
-        status, limit,
-    )
+            status, limit,
+        )
     return {"transfers": [{**dict(r), "created_at": r["created_at"].isoformat()} for r in rows]}
 
 
 @app.post("/admin/transfers/{transfer_id}/release")
-async def admin_release(transfer_id: int, request: Request,
+async def admin_release(transfer_id: Id, request: Request,
                         x_admin_token: str | None = Header(None), x_admin_id: str | None = Header(None)):
     who = admin(x_admin_token, x_admin_id)
     return await run_idempotent(request, None, {"transfer_id": transfer_id},
@@ -413,7 +453,7 @@ async def admin_release(transfer_id: int, request: Request,
 
 
 @app.post("/admin/transfers/{transfer_id}/reject")
-async def admin_reject(transfer_id: int, body: AdminReason, request: Request,
+async def admin_reject(transfer_id: Id, body: AdminReason, request: Request,
                        x_admin_token: str | None = Header(None), x_admin_id: str | None = Header(None)):
     who = admin(x_admin_token, x_admin_id)
     return await run_idempotent(request, None, body.model_dump(),
@@ -421,7 +461,7 @@ async def admin_reject(transfer_id: int, body: AdminReason, request: Request,
 
 
 @app.post("/admin/transfers/{transfer_id}/reverse", status_code=201)
-async def admin_reverse(transfer_id: int, body: AdminReason, request: Request,
+async def admin_reverse(transfer_id: Id, body: AdminReason, request: Request,
                         x_admin_token: str | None = Header(None), x_admin_id: str | None = Header(None)):
     who = admin(x_admin_token, x_admin_id)
     return await run_idempotent(request, None, body.model_dump(),
@@ -433,20 +473,20 @@ async def admin_run_reconciliation(request: Request, x_admin_token: str | None =
                                    x_admin_id: str | None = Header(None)):
     who = admin(x_admin_token, x_admin_id)
 
-    async def handler(conn):
+    async def job():
         try:
-            result = await reconciliation.run(f"admin:{who}")
+            return 200, await reconciliation.run(f"admin:{who}")
         except reconciliation.JobAlreadyRunning:
             raise ApiError(409, "JOB_ALREADY_RUNNING", "A reconciliation run is already in progress") from None
-        return 200, result, None
 
-    return await run_idempotent(request, None, {}, handler)
+    # Detached: no pooled connection or open transaction is held while the checks run.
+    return await run_idempotent_detached(request, None, {}, job)
 
 
 @app.get("/admin/reconciliation/runs/{run_id}")
-async def admin_get_run(run_id: int, x_admin_token: str | None = Header(None), x_admin_id: str | None = Header(None)):
+async def admin_get_run(run_id: Id, x_admin_token: str | None = Header(None), x_admin_id: str | None = Header(None)):
     admin(x_admin_token, x_admin_id)
-    async with db.pool().acquire() as conn:
+    async with db.acquire() as conn:
         result = await reconciliation.get_run(conn, run_id)
     if result is None:
         raise not_found("Run")
@@ -458,21 +498,26 @@ async def admin_explain_flags(request: Request, x_admin_token: str | None = Head
                               x_admin_id: str | None = Header(None)):
     admin(x_admin_token, x_admin_id)
 
-    async def handler(conn):
-        return 200, await flag_explainer.explain_pending(), None
+    async def job():
+        try:
+            return 200, await flag_explainer.explain_pending()
+        except flag_explainer.AlreadyRunning:
+            raise ApiError(409, "JOB_ALREADY_RUNNING", "Flag explanations are already running") from None
 
-    return await run_idempotent(request, None, {}, handler)
+    # Detached: the LLM calls run with no pooled connection or transaction held.
+    return await run_idempotent_detached(request, None, {}, job)
 
 
 @app.get("/admin/risk-flags")
-async def admin_list_flags(limit: int = Query(50, le=200), x_admin_token: str | None = Header(None),
+async def admin_list_flags(limit: int = Query(50, ge=1, le=200), x_admin_token: str | None = Header(None),
                            x_admin_id: str | None = Header(None)):
     admin(x_admin_token, x_admin_id)
-    rows = await db.pool().fetch(
+    async with db.acquire() as conn:
+        rows = await conn.fetch(
         """SELECT f.id, f.transfer_id, r.code AS rule, f.action, f.details, f.llm_label, f.llm_explanation,
                   f.llm_model, f.explained_at, f.created_at
              FROM risk_flags f JOIN risk_rules r ON r.id = f.risk_rule_id
             ORDER BY f.id DESC LIMIT $1""",
-        limit,
-    )
+            limit,
+        )
     return {"flags": [json.loads(json.dumps(dict(r), default=str)) for r in rows]}

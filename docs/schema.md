@@ -3,6 +3,8 @@
 The schema was designed from the requirements before any application code. The migrations that build it from an empty
 database are [`migrations/001_schema.sql`](../migrations/001_schema.sql) (tables, constraints, indexes, triggers) and
 [`migrations/002_reference_data.sql`](../migrations/002_reference_data.sql) (system accounts, fee and risk rules, job lock rows).
+Later migrations add to them without editing them: [`003`](../migrations/003_kyc_risk_rule.sql) adds the KYC risk rule and
+[`004`](../migrations/004_transfer_integrity.sql) tightens transfer integrity (see section 5).
 
 Conventions: plural `snake_case` table names, singular column names, a system-generated `BIGINT GENERATED ALWAYS AS
 IDENTITY` primary key on every table, money as `BIGINT` paise (never float), times as `TIMESTAMPTZ`.
@@ -84,7 +86,10 @@ reconciliation_mismatches(id PK, run_id FK->reconciliation_runs, check_name, ent
 
 `transfers` keeps `from_account_id` / `to_account_id` even though the entries also say which accounts moved: a **held**
 transfer has no entries yet (it moves no money until released), so the requested source and destination must live on
-the transfer itself. The entries are the postings that actually happened; the reconciliation job checks that they agree.
+the transfer itself. The entries are the postings that actually happened. They must agree: the commit-time trigger
+refuses a transfer whose entries are not exactly a debit of `amount` on `from_account_id` and a credit of `amount` on
+`to_account_id`, the transfer row cannot be rewritten afterwards, and the reconciliation check `entries_match_transfer`
+reports any disagreement that got in anyway (for example with triggers bypassed).
 
 ## 4. ER diagram
 
@@ -210,7 +215,8 @@ erDiagram
 | A user wallet's balance never goes below zero | `accounts_user_wallet_non_negative CHECK (kind = 'system' OR balance >= 0)`; system accounts may go negative |
 | A wallet has an owner, a system account does not | `accounts_owner_matches_kind` CHECK |
 | Ledger entries can be inserted but never updated or deleted | `BEFORE UPDATE OR DELETE` row trigger and `BEFORE TRUNCATE` statement trigger raising an error (`forbid_mutation`) |
-| Every transfer's debits = credits = transfer amount | `DEFERRABLE INITIALLY DEFERRED` constraint trigger `ledger_entries_balanced`, checked at COMMIT |
+| Every posted transfer is exactly one debit of `amount` on `from_account_id` and one credit of `amount` on `to_account_id` (so debits = credits = amount) | `DEFERRABLE INITIALLY DEFERRED` constraint trigger `ledger_entries_balanced`, checked at COMMIT (function redefined in 004) |
+| A transfer's instruction (type, amount, accounts, parent, initiator, note, created_at) never changes; status only moves `held -> completed`, `held -> rejected` or `completed -> reversed`; transfers are never deleted | `BEFORE UPDATE` trigger `transfers_guard_update`, `BEFORE DELETE` / `BEFORE TRUNCATE` triggers (`forbid_mutation`), all in 004 |
 | A transfer is reversed at most once | partial unique index `transfers_one_reversal_per_original` |
 | Reversals and fees always point to a parent, nothing else does | `transfers_parent_iff_derived` CHECK |
 | Idempotency key unique per user | `UNIQUE NULLS NOT DISTINCT (user_id, idempotency_key)` (PG 15 feature: NULL users, i.e. sign-up and admin calls, are deduplicated too) |

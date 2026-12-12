@@ -50,17 +50,21 @@ an `X-Admin-Id` that is written to the audit log.
 | `POST /transfers` | Send money `{from_wallet_id, to_wallet_id, amount, note?}`; 201 completed, 202 held for review |
 | `POST /wallets/{id}/withdraw` | Withdraw `{amount}` (wallet -> cash-out, plus a Rs 5 fee transfer to fee revenue) |
 | `GET /wallets/{id}/balance` | Current balance |
-| `GET /wallets/{id}/statement?limit=&offset=` or `?limit=&cursor=` | Entries newest first (`ORDER BY created_at DESC, id DESC`); every page returns `next_cursor` |
-| `GET /transfers/{id}` | Transfer with its ledger entries, risk flags and full status history |
+| `GET /wallets/{id}/statement?limit=&offset=` or `?limit=&cursor=` | Entries newest first (`ORDER BY created_at DESC, id DESC`); every page returns `next_cursor`. `offset` is capped at 10,000: go deeper with the cursor |
+| `GET /transfers/{id}` | Transfer with its ledger entries. The sender and admins also see its risk flags and the full status history (who changed it and why); the receiver sees only each status and when |
 | `POST /transfers/{id}/cancel` | The sender withdraws their own held transfer (it becomes `rejected`; no money had moved) |
 | `POST /users/{id}/statement/ask` | `{question}` in plain English; answer + the transfer ids behind it |
 | `GET /admin/transfers?status=held` | Review queue |
-| `POST /admin/transfers/{id}/release` / `reject` / `reverse` | Release or reject a held transfer; reverse a completed one with a new reversal transfer |
-| `POST /admin/reconciliation/run`, `GET /admin/reconciliation/runs/{id}` | Run the nightly checks now; read a report |
+| `POST /admin/transfers/{id}/release` / `reject` / `reverse` | Release or reject a held transfer; reverse a completed one with a new reversal transfer. A release that finds the money short or a wallet frozen returns 422 and the transfer **stays held** |
+| `POST /admin/reconciliation/run`, `GET /admin/reconciliation/runs/{id}` | Run the nightly checks now (409 `JOB_ALREADY_RUNNING` while another run is in progress); read a report |
 | `POST /admin/risk-flags/explain`, `GET /admin/risk-flags` | Run the LLM explanation step now; list flags with labels |
 | `POST /admin/users/{id}/kyc` | Set KYC status |
 
 Every error, everywhere, has one shape: `{"code": "INSUFFICIENT_FUNDS", "message": "...", "request_id": "..."}`.
+Bad input is a 4xx in that shape, never a 500: ids beyond `BIGINT` and negative limits are 400 `VALIDATION_ERROR`, as is
+a NUL character in any text field; an `X-User-Id` that names no user is 404 `USER_NOT_FOUND`; two sign-ups racing for
+the same email get one 201 and 409 `USER_EXISTS`. A request that cannot get a database connection within 5 s gets
+503 `SERVICE_BUSY`.
 
 ### A five-minute demo script
 
@@ -160,27 +164,42 @@ atomically, there is never a "key exists but the money state is unknown" window.
 in between; unexpected 5xx errors roll back everything including the key, so the client can retry safely. The request
 hash is SHA-256 over method + path + canonical JSON body, so the same key on a different endpoint or with a different
 amount returns **422 `IDEMPOTENCY_KEY_REUSED`**. Responses are stored as `JSON` (not `JSONB`, which reorders keys) so a
-replay is **byte-identical**. Keys older than 24 hours are deleted by the nightly job.
+replay is **byte-identical**. Keys older than 24 hours are deleted by the nightly job, in batches of 10,000.
+
+Errors that describe a passing condition rather than an answer (`JOB_ALREADY_RUNNING`, `SERVICE_BUSY`,
+`IDEMPOTENCY_IN_PROGRESS`, any 5xx) are **not** saved: the key is rolled back with them, so a retry with the same key
+runs again instead of replaying "busy" for 24 hours. The two long admin jobs (`/admin/reconciliation/run`,
+`/admin/risk-flags/explain`) claim the key and commit it first, give the pooled connection back, run on their own
+dedicated connections, and save the response at the end; a retry that arrives meanwhile gets 409
+`IDEMPOTENCY_IN_PROGRESS`.
 
 ### Milestone 4: reconciliation
 
 All checks are plain SQL in [`app/reconciliation.py`](app/reconciliation.py) and run in **one REPEATABLE READ
 transaction**: everything balances; every transfer balances (`GROUP BY transfer_id HAVING`); stored balance = computed;
 no wallet's computed balance below zero; nothing orphaned (completed transfers with no entries, held/rejected transfers
-with entries, entries with no transfer). It writes one `reconciliation_runs` row per run and one
+with entries, entries with no transfer); every posted transfer's entries are exactly a debit of its amount on its source
+and a credit of its amount on its destination (`entries_match_transfer`); and every transfer's status is the last status
+in its audit trail (`status_matches_history`). It writes one `reconciliation_runs` row per run and one
 `reconciliation_mismatches` row per problem, and never fixes anything. A `job_locks` row taken with
-`SELECT ... FOR UPDATE NOWAIT` ensures one run at a time (a second run exits; the API returns 409). The worker runs it
-nightly at 02:00 IST, and `POST /admin/reconciliation/run` runs it on demand.
+`SELECT ... FOR UPDATE NOWAIT` ensures one run at a time (a second run exits; the API returns 409), and within one
+process a second run is refused before it even connects. A run uses two dedicated connections of its own, never the
+request pool, so concurrent requests cannot deadlock the pool waiting on each other. The worker runs it nightly at
+02:00 IST, and `POST /admin/reconciliation/run` runs it on demand.
 
 In the acceptance test (10,000 seeded transfers; one entry's amount changed, one credit deleted, one stored balance
 changed) the report names exactly the transfers and accounts behind those three corruptions and nothing else. A
 corruption is reported by every check it genuinely breaks: the changed entry shows up as an unbalanced transfer and a
 wrong stored balance on its account; the deleted credit likewise; the edited balance only as a stored-balance mismatch;
-and the first two together make the global debit/credit totals disagree (one ledger-level row). The test asserts that
-exact set of six rows.
+and the first two together make the global debit/credit totals disagree (one ledger-level row). The changed entry and
+the deleted credit also leave their transfers without a matching debit/credit pair (`entries_match_transfer`). The test
+asserts that exact set of eight rows. A second test tampers with triggers bypassed (an inflated transfer amount, a
+credit posted to the wrong wallet, a status jump with no audit row) and each is reported, with no false positives on a
+clean seeded database.
 
 **Which checks can afford a full scan?** All of the reconciliation checks: each one must look at every entry by
-definition, a parallel sequential scan of 1.24M entries takes 80 to 260 ms, and all seven checks finish in about 1.5 s.
+definition, a parallel sequential scan of 1.24M entries takes 80 to 260 ms, and the original seven checks finish in
+about 1.5 s (the two checks added later join `transfers` to its entries and its audit trail; not yet re-measured at 1.24M).
 An index would add write cost to every transfer to speed up a query that runs once a night. The one index that matters
 here is `ledger_entries (transfer_id)`, and it is there for the **write path** (the commit-time balance trigger), not
 for the nightly job. Details and plans: [`docs/performance.md`](docs/performance.md).
@@ -202,12 +221,17 @@ count cannot be raced by concurrent transfers from the same wallet.
 The four original rules together add about **0.66 ms** per transfer (measured on 500,000 transfers; the KYC rule, added
 later, runs no query). KYC also has a hard rule outside the risk table: a user whose KYC is `rejected` cannot top up or
 send money (403 `KYC_REJECTED`) but can still withdraw what they hold. A held transfer is written with
-status `held` and **no ledger entries**; the sender can cancel it (`POST /transfers/{id}/cancel`), and an admin release re-locks the accounts, re-checks the balance, and either posts
-the entries (`completed`) or marks it `rejected` if the money is gone. Every status change lands in
-`transfer_status_changes` with who and when.
+status `held` and **no ledger entries**; the sender can cancel it (`POST /transfers/{id}/cancel`), and an admin release
+re-locks the accounts, re-checks the balance, and posts the entries (`completed`). If the money is short or either
+wallet is frozen at that moment, the release returns 422 (`INSUFFICIENT_FUNDS` / `ACCOUNT_NOT_ACTIVE`) and the transfer
+**stays held**, so a later release (with a new key) can succeed once the user tops up; rejecting is always an explicit
+decision (admin `reject` or sender `cancel`). Every status change lands in `transfer_status_changes` with who and when.
 
-The LLM never decides anything. Nightly, each flag from that day is sent to it with the rule and the wallet's last 10
-transfers as JSON inside `<data>` tags, and the system prompt says everything there is untrusted data; we neutralise
+The LLM never decides anything. Nightly, each unexplained flag from the last 7 days (so a missed night is caught up) is
+sent to it, in batches of 100, with the rule and the wallet's last 10 transfers as JSON inside `<data>` tags. Notes are
+included only on transfers the wallet itself sent: notes on incoming transfers were written by other people, so they
+are left out. The explainer runs on its own connection with no transaction open while the model thinks. The system
+prompt says everything in `<data>` is untrusted data; we neutralise
 any `</data>` in notes, and the reply must validate as exactly `{explanation, label}` with a label from
 `likely_ok | review | likely_fraud`, otherwise it is discarded. For statement Q&A the LLM only turns the question into
 `{"type", "counterparty", "from", "to"}`; our code validates it strictly (unknown keys, bad types, bad dates or a
@@ -243,8 +267,9 @@ on disk). The bonus cursor version, `WHERE (created_at, id) < ($ts, $id)`, seeks
 * Wallet currency is INR only, enforced by a CHECK.
 * A `frozen` or `closed` wallet can neither send nor receive (422 `ACCOUNT_NOT_ACTIVE`). There is no endpoint to freeze
   a wallet yet; it is a status set by operations directly.
-* A held transfer does **not** reserve its amount: the user can keep spending, and the admin release re-checks funds and
-  rejects it if the money is gone. Reserving funds (an `available` vs `ledger` balance) is listed under next steps.
+* A held transfer does **not** reserve its amount: the user can keep spending, and the admin release re-checks funds;
+  if the money is gone it refuses (422) and the transfer stays held until it can be released or someone rejects or
+  cancels it. Reserving funds (an `available` vs `ledger` balance) is listed under next steps.
 
 ## Trade-offs I made
 
@@ -283,6 +308,9 @@ on disk). The bonus cursor version, `WHERE (created_at, id) < ($ts, $id)`, seeks
 tests/test_stampede.py        Rs 500, 100 concurrent Rs 10 transfers, x20; opposite-direction transfers never deadlock
 tests/test_idempotency.py     5 sequential retries, 10 parallel retries, different body -> 422, missing key -> 400, ...
 tests/test_reconciliation.py  10k seeded transfers + 3 corruptions -> exactly those reported; single-run lock; append-only
+tests/test_review_fixes.py    regressions for the review: mis-posted entries and rewritten transfers refused and reported,
+                              64 concurrent reconciliation runs, transient errors not replayed, bad input -> 4xx,
+                              explainer batches without an open transaction, receiver privacy on GET /transfers/{id}
 tests/test_statement_qa.py    10 sample questions, prompt injection via notes and questions, compromised-LLM outputs
 tests/test_risk.py            held / released / rejected / cancelled transfers, KYC rules, frozen wallets, velocity,
                               thresholds from the table, reversals, fees, LLM flag explanations (and an injected one

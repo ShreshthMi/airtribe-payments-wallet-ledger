@@ -323,12 +323,10 @@ async def release_held(conn: asyncpg.Connection, *, transfer_id: int, admin: str
 
     ids = [t["from_account_id"], t["to_account_id"]] + ([fee_revenue] if fee_revenue else [])
     locked = await lock_accounts(conn, ids)
-    try:
-        check_funds(locked, legs + fee_legs)
-    except ApiError as exc:
-        # The money is no longer there: the held transfer can never complete.
-        await change_status(conn, transfer_id, "held", "rejected", f"admin:{admin}", f"release failed: {exc.code}")
-        return 200, await transfer_view(conn, transfer_id), transfer_id
+    # Short of funds, or a wallet frozen right now: refuse the release (422) and leave the
+    # transfer held. The condition may pass (a top-up, an unfreeze), and then a release with a
+    # new key succeeds. Rejecting stays an explicit decision: admin /reject or sender /cancel.
+    check_funds(locked, legs + fee_legs)
 
     await change_status(conn, transfer_id, "held", "completed", f"admin:{admin}", "released after review")
     await post_entries(conn, transfer_id, legs)

@@ -22,7 +22,7 @@ python -m scripts.index_write_cost postgresql://wallet:wallet@localhost:5432/per
 | `unposted_transfer_with_entries` | 29 ms | seq scan of transfers filtered to held/rejected, then index probe on `ledger_entries_transfer_idx` | Benefits from the transfer index; could use the partial `transfers_held_idx` if held transfers were frequent. |
 | `entry_without_transfer` | 221 ms | anti-join, parallel seq scans | **No.** |
 
-All seven checks together take about 1.5 s on 1.24M entries inside one REPEATABLE READ transaction. That is comfortably
+The original seven checks together take about 1.5 s on 1.24M entries inside one REPEATABLE READ transaction. That is comfortably
 a nightly job, so the full scans are the right choice: an index would only add write cost to every transfer for a query
 that runs once a day and reads everything anyway. At 100M+ entries the next step would be incremental reconciliation
 (check only entries since the last clean run, plus per-day checkpoint balances), not more indexes.

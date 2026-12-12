@@ -36,16 +36,50 @@ async def test_large_transfer_is_held_and_moves_no_money(api, client, pool):
         (None, "held", f"user:{u}"), ("held", "completed", "admin:test-admin")]
 
 
-async def test_held_transfer_rejected_when_money_is_gone(api, client, pool):
-    u, src = await api.user_with_wallet("Drainer", balance=5_500_000)
+async def test_release_without_funds_keeps_transfer_held(api, client, pool):
+    """A release that fails the funds check is refused (422) and the transfer stays held.
+
+    Before: the release rejected the transfer for good with a 200, so after a top-up
+    the customer's payment could never go through.
+    """
+    from app import reconciliation
+    u, src = await api.user_with_wallet("Drainer", balance=6_000_000)        # Rs 60,000
     _, dst = await api.user_with_wallet("Drain Dst")
     await pool.execute("UPDATE accounts SET created_at = now() - interval '30 days' WHERE id = $1", src)
-    held = (await api.transfer(u, src, dst, 5_000_000)).json()
+    held = (await api.transfer(u, src, dst, 5_500_000)).json()               # Rs 55,000 -> held
     assert held["status"] == "held"
-    assert (await api.transfer(u, src, dst, 900_000)).status_code == 201     # spends part of it meanwhile
+    assert (await api.transfer(u, src, dst, 900_000)).status_code == 201     # spends Rs 9,000 meanwhile
+
     rel = await client.post(f"/admin/transfers/{held['id']}/release", headers={**ADMIN_HEADERS, **key()})
-    assert rel.json()["status"] == "rejected"
-    assert await balance(pool, src) == 4_600_000
+    assert rel.status_code == 422 and rel.json()["code"] == "INSUFFICIENT_FUNDS"
+    assert await pool.fetchval("SELECT status FROM transfers WHERE id = $1", held["id"]) == "held"
+    assert await pool.fetchval("SELECT count(*) FROM ledger_entries WHERE transfer_id = $1", held["id"]) == 0
+    assert await balance(pool, src) == 5_100_000
+
+    await api.topup(u, src, 1_000_000)                                       # now Rs 61,000
+    rel = await client.post(f"/admin/transfers/{held['id']}/release", headers={**ADMIN_HEADERS, **key()})
+    assert rel.status_code == 200 and rel.json()["status"] == "completed"
+    assert await balance(pool, src) == 600_000
+    assert await balance(pool, dst) == 6_400_000
+    assert (await reconciliation.run("test", pool=pool))["status"] == "passed"
+
+
+async def test_release_to_frozen_wallet_keeps_transfer_held(api, client, pool):
+    u, src = await api.user_with_wallet("Freeze Sender", balance=6_000_000)
+    _, dst = await api.user_with_wallet("Freeze Receiver")
+    await pool.execute("UPDATE accounts SET created_at = now() - interval '30 days' WHERE id = $1", src)
+    held = (await api.transfer(u, src, dst, 5_500_000)).json()
+    assert held["status"] == "held"
+
+    await pool.execute("UPDATE accounts SET status = 'frozen' WHERE id = $1", dst)
+    rel = await client.post(f"/admin/transfers/{held['id']}/release", headers={**ADMIN_HEADERS, **key()})
+    assert rel.status_code == 422 and rel.json()["code"] == "ACCOUNT_NOT_ACTIVE"
+    assert await pool.fetchval("SELECT status FROM transfers WHERE id = $1", held["id"]) == "held"
+
+    await pool.execute("UPDATE accounts SET status = 'active' WHERE id = $1", dst)
+    rel = await client.post(f"/admin/transfers/{held['id']}/release", headers={**ADMIN_HEADERS, **key()})
+    assert rel.status_code == 200 and rel.json()["status"] == "completed"
+    assert await balance(pool, dst) == 5_500_000
 
 
 async def test_new_wallet_large_is_held(api, pool):

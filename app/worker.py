@@ -1,7 +1,7 @@
 """Background worker: runs the nightly job at RECON_DAILY_AT (Asia/Kolkata).
 
-Nightly job = reconciliation -> LLM explanations for today's flags -> delete
-idempotency keys older than 24 hours. Running two workers is safe: the
+Nightly job = reconciliation -> LLM explanations for unexplained flags (last 7 days) ->
+delete idempotency keys older than 24 hours. Each step runs even if an earlier one fails. Running two workers is safe: the
 reconciliation's job_locks row (FOR UPDATE NOWAIT) lets only one run at a time.
 """
 import asyncio
@@ -24,13 +24,24 @@ def seconds_until(hhmm: str, now: datetime) -> float:
 
 
 async def nightly() -> None:
+    """Each step runs even if an earlier one fails, and logs its own outcome."""
     try:
         result = await reconciliation.run("system:nightly")
         log.info("reconciliation run %s: %s, %s mismatches", result["id"], result["status"], result["mismatch_count"])
     except reconciliation.JobAlreadyRunning:
         log.info("reconciliation already running elsewhere; skipping")
-    log.info("flag explanations: %s", await flag_explainer.explain_pending())
-    log.info("idempotency keys deleted: %s", await reconciliation.cleanup_idempotency_keys())
+    except Exception:
+        log.exception("reconciliation failed")
+    try:
+        log.info("flag explanations: %s", await flag_explainer.explain_pending())
+    except flag_explainer.AlreadyRunning:
+        log.info("flag explanations already running; skipping")
+    except Exception:
+        log.exception("flag explanations failed")
+    try:
+        log.info("idempotency keys deleted: %s", await reconciliation.cleanup_idempotency_keys())
+    except Exception:
+        log.exception("idempotency key cleanup failed")
 
 
 async def main() -> None:
