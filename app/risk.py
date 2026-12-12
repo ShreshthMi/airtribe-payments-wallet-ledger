@@ -4,6 +4,7 @@ the risk_rules table, never from code.
 
 Index that keeps each rule fast:
   LARGE_AMOUNT      no query (compares the request amount)
+  UNVERIFIED_KYC_LARGE no query (KYC status is read with the ownership check)
   NEW_WALLET_LARGE  no query (uses the source row we already locked FOR UPDATE)
   VELOCITY          transfers_from_created_idx (from_account_id, created_at DESC)
   NEW_PAYEE_LARGE   transfers_from_to_idx      (from_account_id, to_account_id)
@@ -32,6 +33,7 @@ async def evaluate(
     source: asyncpg.Record,
     to_account_id: int,
     amount: int,
+    kyc_status: str | None = None,
     timings: dict | None = None,
 ) -> list[Fired]:
     rules = await conn.fetch(
@@ -46,6 +48,10 @@ async def evaluate(
         if r["code"] == "LARGE_AMOUNT":
             if amount >= r["amount_threshold"]:
                 hit = {"amount": amount, "threshold": r["amount_threshold"]}
+
+        elif r["code"] == "UNVERIFIED_KYC_LARGE":
+            if kyc_status != "verified" and amount >= r["amount_threshold"]:
+                hit = {"kyc_status": kyc_status, "amount": amount, "threshold": r["amount_threshold"]}
 
         elif r["code"] == "NEW_WALLET_LARGE":
             age = int((datetime.now(timezone.utc) - source["created_at"]).total_seconds())

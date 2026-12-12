@@ -19,7 +19,7 @@ async def test_large_transfer_is_held_and_moves_no_money(api, client, pool):
     assert r.status_code == 202, r.text
     t = r.json()
     assert t["status"] == "held"
-    assert {f["rule"] for f in t["risk_flags"]} == {"LARGE_AMOUNT", "NEW_PAYEE_LARGE"}
+    assert {f["rule"] for f in t["risk_flags"]} == {"LARGE_AMOUNT", "NEW_PAYEE_LARGE", "UNVERIFIED_KYC_LARGE"}
     assert await balance(pool, src) == 10_000_000
     assert await pool.fetchval("SELECT count(*) FROM ledger_entries WHERE transfer_id = $1", t["id"]) == 0
 
@@ -37,15 +37,15 @@ async def test_large_transfer_is_held_and_moves_no_money(api, client, pool):
 
 
 async def test_held_transfer_rejected_when_money_is_gone(api, client, pool):
-    u, src = await api.user_with_wallet("Drainer", balance=6_000_000)
+    u, src = await api.user_with_wallet("Drainer", balance=5_500_000)
     _, dst = await api.user_with_wallet("Drain Dst")
     await pool.execute("UPDATE accounts SET created_at = now() - interval '30 days' WHERE id = $1", src)
     held = (await api.transfer(u, src, dst, 5_000_000)).json()
     assert held["status"] == "held"
-    assert (await api.transfer(u, src, dst, 2_000_000)).status_code == 201   # spends it meanwhile
+    assert (await api.transfer(u, src, dst, 900_000)).status_code == 201     # spends part of it meanwhile
     rel = await client.post(f"/admin/transfers/{held['id']}/release", headers={**ADMIN_HEADERS, **key()})
     assert rel.json()["status"] == "rejected"
-    assert await balance(pool, src) == 4_000_000
+    assert await balance(pool, src) == 4_600_000
 
 
 async def test_new_wallet_large_is_held(api, pool):
@@ -150,3 +150,61 @@ async def test_statement_pagination_offset_and_cursor_agree(api, client):
     assert len(by_offset) == 8
     ids = [e["entry_id"] for e in by_offset]
     assert ids == sorted(ids, reverse=True)
+
+
+async def set_kyc(client, user_id, status):
+    r = await client.post(f"/admin/users/{user_id}/kyc", headers={**ADMIN_HEADERS, **key()}, json={"kyc_status": status})
+    assert r.status_code == 200, r.text
+
+
+async def test_unverified_kyc_large_is_held_verified_is_not(api, client, pool):
+    u, src = await api.user_with_wallet("Kyc Pending", balance=5_000_000)
+    _, dst = await api.user_with_wallet("Kyc Dst")
+    await pool.execute("UPDATE accounts SET created_at = now() - interval '30 days' WHERE id = $1", src)
+    r = await api.transfer(u, src, dst, 1_500_000)
+    assert r.status_code == 202
+    assert {f["rule"] for f in r.json()["risk_flags"]} == {"UNVERIFIED_KYC_LARGE", "NEW_PAYEE_LARGE"}
+
+    await set_kyc(client, u, "verified")
+    r = await api.transfer(u, src, dst, 1_500_000)
+    assert r.status_code == 201
+    assert "UNVERIFIED_KYC_LARGE" not in {f["rule"] for f in r.json()["risk_flags"]}
+
+
+async def test_rejected_kyc_cannot_send_or_top_up_but_can_withdraw(api, client, pool):
+    u, src = await api.user_with_wallet("Kyc Rejected", balance=10_000)
+    _, dst = await api.user_with_wallet("Kyc Rejected Dst")
+    await set_kyc(client, u, "rejected")
+    r = await api.transfer(u, src, dst, 100)
+    assert r.status_code == 403 and r.json()["code"] == "KYC_REJECTED"
+    r = await client.post(f"/wallets/{src}/topup", headers={**key(), "X-User-Id": str(u)}, json={"amount": 100})
+    assert r.status_code == 403
+    r = await client.post(f"/wallets/{src}/withdraw", headers={**key(), "X-User-Id": str(u)}, json={"amount": 1_000})
+    assert r.status_code == 201
+    assert await balance(pool, src) == 10_000 - 1_000 - 500
+
+
+async def test_frozen_wallet_cannot_send_or_receive(api, pool):
+    u, src = await api.user_with_wallet("Freeze Src", balance=10_000)
+    v, frozen = await api.user_with_wallet("Freeze Dst", balance=10_000)
+    await pool.execute("UPDATE accounts SET status = 'frozen' WHERE id = $1", frozen)
+    r = await api.transfer(u, src, frozen, 100)
+    assert r.status_code == 422 and r.json()["code"] == "ACCOUNT_NOT_ACTIVE"
+    r = await api.transfer(v, frozen, src, 100)
+    assert r.status_code == 422 and r.json()["code"] == "ACCOUNT_NOT_ACTIVE"
+    assert await balance(pool, src) == 10_000 and await balance(pool, frozen) == 10_000
+
+
+async def test_sender_can_cancel_own_held_transfer(api, client, pool):
+    u, src = await api.user_with_wallet("Canceller", balance=10_000_000)
+    other, _ = await api.user_with_wallet("Not The Sender")
+    _, dst = await api.user_with_wallet("Cancel Dst")
+    held = (await api.transfer(u, src, dst, 6_000_000)).json()
+    assert held["status"] == "held"
+    r = await client.post(f"/transfers/{held['id']}/cancel", headers={**key(), "X-User-Id": str(other)})
+    assert r.status_code == 403
+    r = await client.post(f"/transfers/{held['id']}/cancel", headers={**key(), "X-User-Id": str(u)})
+    assert r.status_code == 200 and r.json()["status"] == "rejected"
+    rel = await client.post(f"/admin/transfers/{held['id']}/release", headers={**ADMIN_HEADERS, **key()})
+    assert rel.status_code == 409
+    assert await balance(pool, src) == 10_000_000

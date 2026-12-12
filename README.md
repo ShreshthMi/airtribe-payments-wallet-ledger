@@ -25,6 +25,7 @@ a small interface (optional Anthropic provider).
 docker compose up --build -d                     # db + api (http://localhost:8000) + worker; migrations run on start
 docker compose exec api python -m scripts.seed   # 1,000 users, 2,000 wallets, 100,000 transfers (~20 s)
 docker compose --profile test run --rm tests     # the whole test suite against a throwaway database
+docker compose exec api python -m scripts.stampede_http --runs 20   # the stampede over real HTTP, against the running API
 ```
 
 Interactive API docs: <http://localhost:8000/docs>. To start over: `docker compose down -v`.
@@ -51,6 +52,7 @@ an `X-Admin-Id` that is written to the audit log.
 | `GET /wallets/{id}/balance` | Current balance |
 | `GET /wallets/{id}/statement?limit=&offset=` or `?limit=&cursor=` | Entries newest first (`ORDER BY created_at DESC, id DESC`); every page returns `next_cursor` |
 | `GET /transfers/{id}` | Transfer with its ledger entries, risk flags and full status history |
+| `POST /transfers/{id}/cancel` | The sender withdraws their own held transfer (it becomes `rejected`; no money had moved) |
 | `POST /users/{id}/statement/ask` | `{question}` in plain English; answer + the transfer ids behind it |
 | `GET /admin/transfers?status=held` | Review queue |
 | `POST /admin/transfers/{id}/release` / `reject` / `reverse` | Release or reject a held transfer; reverse a completed one with a new reversal transfer |
@@ -192,12 +194,15 @@ count cannot be raced by concurrent transfers from the same wallet.
 | Rule | Action | Default threshold | Index that keeps it fast | Time added |
 |---|---|---|---|---|
 | `LARGE_AMOUNT` | hold | >= Rs 50,000 | none (compares the request) | ~0.001 ms |
+| `UNVERIFIED_KYC_LARGE` | hold | >= Rs 10,000 from a user whose KYC is not `verified` | none (KYC status is read with the ownership check) | ~0.001 ms |
 | `NEW_WALLET_LARGE` | hold | >= Rs 20,000 from a wallet opened < 24 h ago | none (uses the locked row) | ~0.003 ms |
 | `VELOCITY` | flag (allow) | > 20 outgoing transfers in 60 s | `transfers (from_account_id, created_at DESC)` | ~0.28 ms |
 | `NEW_PAYEE_LARGE` | flag (allow) | first payment to a payee >= Rs 10,000 | `transfers (from_account_id, to_account_id)` | ~0.19 ms |
 
-All four together add about **0.66 ms** per transfer (measured on 500,000 transfers). A held transfer is written with
-status `held` and **no ledger entries**; an admin release re-locks the accounts, re-checks the balance, and either posts
+The four original rules together add about **0.66 ms** per transfer (measured on 500,000 transfers; the KYC rule, added
+later, runs no query). KYC also has a hard rule outside the risk table: a user whose KYC is `rejected` cannot top up or
+send money (403 `KYC_REJECTED`) but can still withdraw what they hold. A held transfer is written with
+status `held` and **no ledger entries**; the sender can cancel it (`POST /transfers/{id}/cancel`), and an admin release re-locks the accounts, re-checks the balance, and either posts
 the entries (`completed`) or marks it `rejected` if the money is gone. Every status change lands in
 `transfer_status_changes` with who and when.
 
@@ -236,6 +241,10 @@ on disk). The bonus cursor version, `WHERE (created_at, id) < ($ts, $id)`, seeks
   inclusive. Only completed transfers count towards totals.
 * Held and rejected transfers have no ledger entries; reversed transfers keep theirs and gain a reversal.
 * Wallet currency is INR only, enforced by a CHECK.
+* A `frozen` or `closed` wallet can neither send nor receive (422 `ACCOUNT_NOT_ACTIVE`). There is no endpoint to freeze
+  a wallet yet; it is a status set by operations directly.
+* A held transfer does **not** reserve its amount: the user can keep spending, and the admin release re-checks funds and
+  rejects it if the money is gone. Reserving funds (an `available` vs `ledger` balance) is listed under next steps.
 
 ## Trade-offs I made
 
@@ -264,6 +273,8 @@ on disk). The bonus cursor version, `WHERE (created_at, id) < ($ts, $id)`, seeks
 * Proper auth (OAuth/JWT), per-admin identities and four-eyes approval for releases and reversals.
 * A separate, non-owner database role for the app with only `INSERT`/`SELECT` on `ledger_entries`, so the append-only
   rule holds through permissions as well as triggers (a table owner can disable its own triggers).
+* Reserve funds for held transfers (an available balance next to the ledger balance), and expire held transfers that
+  nobody reviews within N days.
 * Outbox events for notifications, and rate limiting in front of the API.
 
 ## Tests
@@ -273,8 +284,11 @@ tests/test_stampede.py        Rs 500, 100 concurrent Rs 10 transfers, x20; oppos
 tests/test_idempotency.py     5 sequential retries, 10 parallel retries, different body -> 422, missing key -> 400, ...
 tests/test_reconciliation.py  10k seeded transfers + 3 corruptions -> exactly those reported; single-run lock; append-only
 tests/test_statement_qa.py    10 sample questions, prompt injection via notes and questions, compromised-LLM outputs
-tests/test_risk.py            held / released / rejected transfers, velocity, thresholds from the table, reversals, fees,
-                              LLM flag explanations (and an injected one being discarded), OFFSET vs cursor agree
+tests/test_risk.py            held / released / rejected / cancelled transfers, KYC rules, frozen wallets, velocity,
+                              thresholds from the table, reversals, fees, LLM flag explanations (and an injected one
+                              being discarded), OFFSET vs cursor agree
+scripts/stampede_http.py      the stampede over real HTTP against the running server (2 uvicorn workers), x20
 ```
 
-65 tests, about 15 seconds. CI runs them on every push against a Postgres 15 service container.
+69 tests, about 15 seconds. CI runs them against a Postgres 15 service container, and a second job runs
+`docker compose up`, the HTTP stampede (20 runs) and the test suite inside compose.

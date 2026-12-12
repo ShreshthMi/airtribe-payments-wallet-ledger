@@ -334,6 +334,13 @@ async def create_transfer(body: CreateTransfer, request: Request, x_user_id: str
     )
 
 
+@app.post("/transfers/{transfer_id}/cancel")
+async def cancel_transfer(transfer_id: int, request: Request, x_user_id: str | None = Header(None)):
+    user_id = caller(x_user_id)
+    return await run_idempotent(request, user_id, {"transfer_id": transfer_id},
+                                lambda conn: ledger.cancel_held(conn, transfer_id=transfer_id, user_id=user_id))
+
+
 @app.get("/transfers/{transfer_id}")
 async def get_transfer(transfer_id: int, x_user_id: str | None = Header(None),
                        x_admin_token: str | None = Header(None)):

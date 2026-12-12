@@ -48,6 +48,8 @@ jobs:
           curl -fs localhost:8000/health
           docker compose ps
           test "$(docker compose ps --status running --services | sort | tr '\n' ' ')" = "api db worker "
+      - name: Stampede over real HTTP against the running API (20 runs)
+        run: docker compose exec -T api python -m scripts.stampede_http --runs 20
       - name: Test suite inside compose
         run: docker compose --profile test run --rm tests
       - if: always()

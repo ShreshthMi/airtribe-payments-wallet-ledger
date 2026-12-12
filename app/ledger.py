@@ -31,11 +31,17 @@ class Leg:
 # --------------------------------------------------------------------------
 # Building blocks
 # --------------------------------------------------------------------------
+_SYSTEM_IDS: dict[str, int] = {}
+
+
 async def system_account_id(conn: asyncpg.Connection, code: str) -> int:
-    account_id = await conn.fetchval("SELECT id FROM accounts WHERE system_code = $1", code)
-    if account_id is None:
-        raise RuntimeError(f"system account {code!r} missing; did migrations run?")
-    return account_id
+    """System account ids never change after migration 002, so cache them (one less query per transfer)."""
+    if code not in _SYSTEM_IDS:
+        account_id = await conn.fetchval("SELECT id FROM accounts WHERE system_code = $1", code)
+        if account_id is None:
+            raise RuntimeError(f"system account {code!r} missing; did migrations run?")
+        _SYSTEM_IDS[code] = account_id
+    return _SYSTEM_IDS[code]
 
 
 async def lock_accounts(conn: asyncpg.Connection, account_ids) -> dict[int, asyncpg.Record]:
@@ -63,6 +69,7 @@ def check_funds(locked: dict[int, asyncpg.Record], legs: list[Leg]) -> None:
     for account_id, delta in net.items():
         acct = locked[account_id]
         if acct["kind"] == "user_wallet":
+            # Frozen or closed wallets can neither send nor receive.
             if acct["status"] != "active":
                 raise ApiError(422, "ACCOUNT_NOT_ACTIVE", f"Account {account_id} is {acct['status']}")
             if acct["balance"] + delta < 0:
@@ -145,12 +152,21 @@ def two_legs(from_account_id: int, to_account_id: int, amount: int) -> list[Leg]
     return [Leg(from_account_id, "debit", amount), Leg(to_account_id, "credit", amount)]
 
 
-async def _wallet_owned_by(conn: asyncpg.Connection, wallet_id: int, user_id: int) -> asyncpg.Record:
-    row = await conn.fetchrow("SELECT id, kind, user_id FROM accounts WHERE id = $1", wallet_id)
+async def _wallet_owned_by(conn: asyncpg.Connection, wallet_id: int, user_id: int,
+                           block_rejected_kyc: bool = True) -> asyncpg.Record:
+    row = await conn.fetchrow(
+        """SELECT a.id, a.kind, a.user_id, u.kyc_status
+             FROM accounts a LEFT JOIN users u ON u.id = a.user_id
+            WHERE a.id = $1""",
+        wallet_id,
+    )
     if row is None or row["kind"] != "user_wallet":
         raise not_found(f"Wallet {wallet_id}")
     if row["user_id"] != user_id:
         raise forbidden()
+    # A user whose KYC was rejected cannot add or send money (they may still withdraw what they have).
+    if block_rejected_kyc and row["kyc_status"] == "rejected":
+        raise ApiError(403, "KYC_REJECTED", "KYC was rejected; only withdrawals are allowed")
     return row
 
 
@@ -213,7 +229,7 @@ async def peer_transfer(
 ) -> tuple[int, dict, int]:
     if from_wallet_id == to_wallet_id:
         raise ApiError(400, "SAME_ACCOUNT", "Source and destination must differ")
-    await _wallet_owned_by(conn, from_wallet_id, user_id)
+    owner = await _wallet_owned_by(conn, from_wallet_id, user_id)
     dest = await conn.fetchrow("SELECT id, kind FROM accounts WHERE id = $1", to_wallet_id)
     if dest is None or dest["kind"] != "user_wallet":
         raise not_found(f"Wallet {to_wallet_id}")
@@ -226,7 +242,7 @@ async def peer_transfer(
     # 3. Fraud rules run inside this transaction, before any money moves.
     fired = await risk.evaluate(
         conn, transfer_type="peer_transfer", source=locked[from_wallet_id],
-        to_account_id=to_wallet_id, amount=amount,
+        to_account_id=to_wallet_id, amount=amount, kyc_status=owner["kyc_status"],
     )
     status = "held" if any(f.action == "hold" for f in fired) else "completed"
 
@@ -245,7 +261,7 @@ async def peer_transfer(
 
 
 async def withdraw(conn: asyncpg.Connection, *, user_id: int, wallet_id: int, amount: int) -> tuple[int, dict, int]:
-    await _wallet_owned_by(conn, wallet_id, user_id)
+    owner = await _wallet_owned_by(conn, wallet_id, user_id, block_rejected_kyc=False)
     cash_out = await system_account_id(conn, "cash_out")
     fee_revenue = await system_account_id(conn, "fee_revenue")
     fee = await _withdrawal_fee(conn)
@@ -258,6 +274,7 @@ async def withdraw(conn: asyncpg.Connection, *, user_id: int, wallet_id: int, am
 
     fired = await risk.evaluate(
         conn, transfer_type="withdrawal", source=locked[wallet_id], to_account_id=cash_out, amount=amount,
+        kyc_status=owner["kyc_status"],
     )
     status = "held" if any(f.action == "hold" for f in fired) else "completed"
     transfer_id = await insert_transfer(
@@ -330,6 +347,17 @@ async def reject_held(conn: asyncpg.Connection, *, transfer_id: int, admin: str,
     if t["status"] != "held":
         raise ApiError(409, "INVALID_STATUS_TRANSITION", f"Transfer {transfer_id} is {t['status']}, not held")
     await change_status(conn, transfer_id, "held", "rejected", f"admin:{admin}", reason or "rejected after review")
+    return 200, await transfer_view(conn, transfer_id), transfer_id
+
+
+async def cancel_held(conn: asyncpg.Connection, *, transfer_id: int, user_id: int) -> tuple[int, dict, int]:
+    """The sender can withdraw their own held transfer instead of waiting for a review."""
+    t = await _lock_transfer(conn, transfer_id)
+    if t["initiated_by_user_id"] != user_id:
+        raise forbidden()
+    if t["status"] != "held":
+        raise ApiError(409, "INVALID_STATUS_TRANSITION", f"Transfer {transfer_id} is {t['status']}, not held")
+    await change_status(conn, transfer_id, "held", "rejected", f"user:{user_id}", "cancelled by sender")
     return 200, await transfer_view(conn, transfer_id), transfer_id
 
 
