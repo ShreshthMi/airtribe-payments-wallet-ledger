@@ -284,8 +284,26 @@ on disk). The bonus cursor version, `WHERE (created_at, id) < ($ts, $id)`, seeks
 * **One-row-at-a-time locking** (a loop of `SELECT ... FOR UPDATE WHERE id = $1`) instead of one
   `WHERE id = ANY(...) ORDER BY id FOR UPDATE`: one extra round trip, but the lock order is explicit in the code.
 * **Mock LLM by default**, so tests and the demo need no network or API key; `LLM_PROVIDER=anthropic` with
-  `ANTHROPIC_API_KEY` switches to a real model behind the same interface. The Q&A endpoint calls the model inside the
+  `ANTHROPIC_API_KEY` switches to a real model behind the same interface, through the official `anthropic` SDK (effort
+  `low`, no sampling parameters, a refusal or a reply cut off at `max_tokens` treated as invalid output, an outage
+  answered with 503 `LLM_UNAVAILABLE` and not cached). The real provider is covered only by offline tests with a fake
+  client: it has not been called live. The Q&A endpoint calls the model inside the
   request's transaction for simplicity; with a real model I would call it before opening the transaction.
+
+## Known limitations (from the review, not fixed yet)
+
+An adversarial review found the defects fixed in `tests/test_review_fixes.py`. These items from it are still open:
+
+* **Fraud-rule gaps (F9):** top-ups run no risk rules; nothing sums amounts, so many transfers just under a threshold
+  pass (structuring); a user whose KYC was rejected can still receive and withdraw; moving money between your own
+  wallets can be held as a "new payee".
+* **Lock order (F10):** system accounts (ids 1-3) are locked before user wallets, so a top-up waits on `cash_in`
+  behind unrelated work.
+* **Explainer index (F11):** `transfers (to_account_id, created_at DESC)` and the two-sided query are in place, but
+  their read gain and extra write cost have not been measured.
+* **Audit identity and perf figure (F12):** a missing `X-Admin-Id` is still recorded as `admin:unknown`, and the
+  statement index's write cost (about 1.5% above) measured about 11% in the review; not re-measured.
+* **Real LLM provider (F7):** not exercised end to end (no API key was available).
 
 ## What I would do next
 

@@ -19,7 +19,7 @@ from pydantic import BaseModel, ConfigDict, Field, StrictInt, field_validator
 from app import config, db, flag_explainer, ledger, reconciliation, statement_qa
 from app.errors import ApiError, forbidden, not_found
 from app.idempotency import error_body, run_idempotent, run_idempotent_detached
-from app.llm import get_llm
+from app.llm import LLMUnavailable, get_llm
 
 MAX_AMOUNT = 10**12  # sanity cap: 10^12 paise = Rs 1,000 crore
 INT64_MAX = 2**63 - 1  # every id is a Postgres BIGINT
@@ -415,7 +415,10 @@ async def ask(user_id: Id, body: Question, request: Request, x_user_id: str | No
         raise forbidden()  # you can only ask about your own statement
 
     async def handler(conn):
-        return 200, await statement_qa.answer(conn, get_llm(), user_id, body.question), None
+        try:
+            return 200, await statement_qa.answer(conn, get_llm(), user_id, body.question), None
+        except LLMUnavailable:
+            raise ApiError(503, "LLM_UNAVAILABLE", "The assistant is unavailable; retry shortly") from None
 
     return await run_idempotent(request, user_id, body.model_dump(), handler)
 

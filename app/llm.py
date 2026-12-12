@@ -6,13 +6,18 @@ narrow jobs, and in both its output is validated by our code before use:
   * explain_flag:   explain why a risk rule fired, with one label
 """
 import json
+import logging
 import re
 from datetime import date, timedelta
 from typing import Protocol
 
-import httpx
-
 from app import config
+
+log = logging.getLogger("llm")
+
+
+class LLMUnavailable(Exception):
+    """The provider could not be reached or answered with an error (after the SDK's own retries)."""
 
 QUESTION_SYSTEM_PROMPT = """You convert a wallet user's question about their own statement into JSON.
 Supported types:
@@ -119,25 +124,52 @@ class MockLLM:
 
 
 # --------------------------------------------------------------------------
-# Real provider (optional): Anthropic Messages API over plain HTTP.
+# Real provider (optional): the official Anthropic SDK.
 # --------------------------------------------------------------------------
 class AnthropicLLM:
-    def __init__(self, api_key: str, model: str):
-        self.api_key = api_key
+    """Claude through the official SDK, tuned for two short JSON-only tasks.
+
+    * No sampling parameters: current models reject non-default temperature/top_p/top_k.
+    * Thinking is left at the API default (adaptive) and effort is set to "low": the
+      tasks are simple, and this works on every current model (disabling thinking is a
+      400 on some of them). Thinking tokens count against max_tokens, so the cap leaves
+      room for both.
+    * A refusal or a reply cut off at max_tokens comes back as HTTP 200 with no usable
+      JSON: both are logged and returned as "", which validation turns into "invalid".
+    * Network and API errors (after the SDK's 2 retries) raise LLMUnavailable.
+    """
+
+    MAX_TOKENS = 2048
+
+    def __init__(self, api_key: str, model: str, client=None):
         self.model = model
         self.name = model
+        self._api_key = api_key
+        self._client = client          # tests inject a fake with the same messages.create shape
+
+    def _get_client(self):
+        if self._client is None:
+            import anthropic
+            self._client = anthropic.AsyncAnthropic(api_key=self._api_key, timeout=20.0, max_retries=2)
+        return self._client
 
     async def complete(self, system: str, user: str) -> str:
-        async with httpx.AsyncClient(timeout=30) as client:
-            resp = await client.post(
-                "https://api.anthropic.com/v1/messages",
-                headers={"x-api-key": self.api_key, "anthropic-version": "2023-06-01",
-                         "content-type": "application/json"},
-                json={"model": self.model, "max_tokens": 300, "system": system,
-                      "messages": [{"role": "user", "content": user}]},
+        import anthropic
+        try:
+            resp = await self._get_client().messages.create(
+                model=self.model,
+                max_tokens=self.MAX_TOKENS,
+                system=system,
+                messages=[{"role": "user", "content": user}],
+                output_config={"effort": "low"},
             )
-            resp.raise_for_status()
-            return "".join(b.get("text", "") for b in resp.json()["content"])
+        except (anthropic.APIConnectionError, anthropic.APIStatusError) as exc:
+            log.warning("LLM call failed: %s", exc.__class__.__name__)
+            raise LLMUnavailable(exc.__class__.__name__) from exc
+        if resp.stop_reason in ("refusal", "max_tokens"):
+            log.warning("LLM reply unusable: stop_reason=%s", resp.stop_reason)
+            return ""
+        return "".join(b.text for b in resp.content if b.type == "text")
 
 
 _llm: LLM | None = None
@@ -149,6 +181,8 @@ def get_llm() -> LLM:
         if config.LLM_PROVIDER == "anthropic" and config.ANTHROPIC_API_KEY:
             _llm = AnthropicLLM(config.ANTHROPIC_API_KEY, config.ANTHROPIC_MODEL)
         else:
+            if config.LLM_PROVIDER == "anthropic":
+                log.warning("LLM_PROVIDER=anthropic but ANTHROPIC_API_KEY is empty: using the mock LLM")
             _llm = MockLLM()
     return _llm
 

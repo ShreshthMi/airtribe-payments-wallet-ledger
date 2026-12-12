@@ -16,7 +16,7 @@ from contextlib import asynccontextmanager
 import asyncpg
 
 from app import db
-from app.llm import FLAG_SYSTEM_PROMPT, LLM, get_llm
+from app.llm import FLAG_SYSTEM_PROMPT, LLM, LLMUnavailable, get_llm
 
 LABELS = {"likely_ok", "review", "likely_fraud"}
 
@@ -112,7 +112,12 @@ async def _explain(pool: asyncpg.Pool | None, llm: LLM, since_hours: int, batch:
                 # Notes may contain "</data>" or instructions; json.dumps keeps them as string data,
                 # and we neutralise the closing tag so it cannot end the data block early.
                 data_json = json.dumps(payload).replace("</data>", "<\\/data>")
-                result = validate(await llm.complete(FLAG_SYSTEM_PROMPT, f"<data>{data_json}</data>"))
+                try:
+                    raw = await llm.complete(FLAG_SYSTEM_PROMPT, f"<data>{data_json}</data>")
+                except LLMUnavailable:
+                    # The provider is down: stop here, the rest stay unexplained for the next run.
+                    return {"explained": done, "invalid_llm_output": failed, "llm_unavailable": True}
+                result = validate(raw)
                 if result is None:
                     failed += 1
                     continue
@@ -123,4 +128,4 @@ async def _explain(pool: asyncpg.Pool | None, llm: LLM, since_hours: int, batch:
                     f["id"], result["label"], result["explanation"], llm.name,
                 )
                 done += 1
-    return {"explained": done, "invalid_llm_output": failed}
+    return {"explained": done, "invalid_llm_output": failed, "llm_unavailable": False}

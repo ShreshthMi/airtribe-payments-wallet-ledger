@@ -346,3 +346,81 @@ async def test_receiver_does_not_see_sender_risk_flags_or_reviewer(api, client, 
 
     admin_view = (await client.get(f"/transfers/{t['id']}", headers=ADMIN_HEADERS)).json()
     assert admin_view["risk_flags"] and admin_view["status_history"][-1]["reason"]
+
+
+# --------------------------------------------------------------------------
+# F7: the real provider (offline: a fake client stands in for the SDK)
+# --------------------------------------------------------------------------
+from types import SimpleNamespace  # noqa: E402
+
+import anthropic  # noqa: E402
+import httpx2  # noqa: E402
+
+from app import llm as llm_module  # noqa: E402
+from app.llm import AnthropicLLM, LLMUnavailable  # noqa: E402
+
+
+class FakeMessages:
+    def __init__(self, reply=None, error=None):
+        self.calls, self.reply, self.error = [], reply, error
+
+    async def create(self, **kwargs):
+        self.calls.append(kwargs)
+        if self.error:
+            raise self.error
+        return self.reply
+
+
+def fake_client(stop_reason="end_turn", text="", error=None):
+    reply = SimpleNamespace(stop_reason=stop_reason, content=[
+        SimpleNamespace(type="thinking", thinking=""), SimpleNamespace(type="text", text=text)])
+    return SimpleNamespace(messages=FakeMessages(reply, error))
+
+
+async def test_anthropic_request_shape():
+    client = fake_client(text='{"type": null}')
+    out = await AnthropicLLM("key", "claude-haiku-5-5", client=client).complete("SYS", "USER")
+    assert out == '{"type": null}'                      # thinking blocks are skipped, text is joined
+    (kw,) = client.messages.calls
+    assert kw["model"] == "claude-haiku-5-5"
+    assert kw["system"] == "SYS" and kw["messages"] == [{"role": "user", "content": "USER"}]
+    assert kw["max_tokens"] >= 1024                      # room for thinking and the JSON
+    assert kw["output_config"] == {"effort": "low"}
+    assert "thinking" not in kw                          # API default; "disabled" is a 400 on some models
+    assert not {"temperature", "top_p", "top_k"} & set(kw)
+
+
+@pytest.mark.parametrize("stop_reason", ["refusal", "max_tokens"])
+async def test_refusal_or_truncation_counts_as_invalid(pool, stop_reason):
+    good_json = '{"explanation": "Large amount. Review it.", "label": "review"}'
+    llm = AnthropicLLM("key", "claude-haiku-5-5", client=fake_client(stop_reason, good_json))
+    assert await llm.complete("s", "u") == ""
+    await make_flags(pool, 1)
+    out = await flag_explainer.explain_pending(pool=pool, llm=llm)
+    assert out["explained"] == 0 and out["invalid_llm_output"] >= 1 and out["llm_unavailable"] is False
+
+
+async def test_provider_outage_is_503_for_qa_and_stops_the_explainer(api, client, pool):
+    err = anthropic.APIConnectionError(request=httpx2.Request("POST", "https://api.anthropic.com/v1/messages"))
+    down = AnthropicLLM("key", "claude-haiku-5-5", client=fake_client(error=err))
+    with pytest.raises(LLMUnavailable):
+        await down.complete("s", "u")
+
+    await make_flags(pool, 2)
+    out = await flag_explainer.explain_pending(pool=pool, llm=down)
+    assert out["llm_unavailable"] is True and out["explained"] == 0
+
+    u, _ = await api.user_with_wallet("Asker")
+    k = key()
+    previous = llm_module._llm
+    try:
+        llm_module.set_llm(down)
+        r = await client.post(f"/users/{u}/statement/ask", json={"question": "How much did I receive last month?"},
+                              headers={**k, "X-User-Id": str(u)})
+        assert r.status_code == 503 and r.json()["code"] == "LLM_UNAVAILABLE"
+        llm_module.set_llm(llm_module.MockLLM())
+        r = await client.post(f"/users/{u}/statement/ask", json={"question": "How much did I receive last month?"},
+                              headers={**k, "X-User-Id": str(u)})
+        assert r.status_code == 200 and "Idempotent-Replayed" not in r.headers   # the outage was not cached
+    finally:
+        llm_module.set_llm(previous)
