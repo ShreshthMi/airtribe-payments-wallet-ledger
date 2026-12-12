@@ -174,8 +174,11 @@ Errors that describe a passing condition rather than an answer (`JOB_ALREADY_RUN
 `IDEMPOTENCY_IN_PROGRESS`, any 5xx) are **not** saved: the key is rolled back with them, so a retry with the same key
 runs again instead of replaying "busy" for 24 hours. The two long admin jobs (`/admin/reconciliation/run`,
 `/admin/risk-flags/explain`) claim the key and commit it first, give the pooled connection back, run on their own
-dedicated connections, and save the response at the end; a retry that arrives meanwhile gets 409
-`IDEMPOTENCY_IN_PROGRESS`.
+dedicated connections, and save the response at the end of job acceptance (reconciliation) or explanation work.
+A retry during that detached window gets 409 `IDEMPOTENCY_IN_PROGRESS`. On money paths the unique-index wait
+means a concurrent same-key request waits and then replays, rather than returning the brief's 409 "retry shortly".
+That 409 branch is effectively unreachable for ordinary money-path duplicates; since `40dadb2` it is used by
+detached admin jobs. We have not added a key-insert lock timeout; the 10-parallel same-key test still creates one transfer.
 
 ### Milestone 4: reconciliation
 
@@ -226,7 +229,6 @@ count cannot be raced by concurrent transfers from the same wallet.
 | `NEW_WALLET_LARGE` | hold | >= Rs 20,000 from a wallet opened < 24 h ago | none (uses the locked row) | ~0.001 ms |
 | `VELOCITY` | flag (allow) | > 20 outgoing transfers in 60 s | `transfers_from_created_idx` | ~0.065 ms |
 | `NEW_PAYEE_LARGE` | flag (allow) | first payment to a payee > Rs 10,000 | `transfers_from_to_idx` | ~0.033 ms |
-
 | `AMOUNT_SPIKE` | hold | > 5× the completed outgoing peer/withdrawal average in the last 30 days | `transfers_from_created_idx` | ~0.093 ms |
 
 All six rules, including loading `risk_rules`, add **0.237 ms** per transfer in the current PostgreSQL 15.20
@@ -315,11 +317,15 @@ An adversarial review found the defects fixed in `tests/test_review_fixes.py`. T
   pass (structuring); a user whose KYC was rejected can still receive and withdraw; moving money between your own
   wallets can be held as a "new payee".
 * **Lock order (F10):** system accounts (ids 1-3) are locked before user wallets, so a top-up waits on `cash_in`
-  behind unrelated work.
-* **Explainer index (F11):** `transfers (to_account_id, created_at DESC)` and the two-sided query are in place, but
-  their read gain and extra write cost have not been measured.
-* **Audit identity and perf figure (F12):** a missing `X-Admin-Id` is still recorded as `admin:unknown`, and the
-  statement index's write cost (about 1.5% above) measured about 11% in the review; not re-measured.
+  behind unrelated work. One slow wallet stalled an unrelated top-up for **2.7 s** in the review.
+  Ascending `account_id` lock order is required by the brief and remains unchanged.
+* **Explainer index (F11):** the two-sided query measured 13.571 ms without `transfers_to_created_idx`
+  and 0.059 ms with it on the 500k seed (plans in `docs/performance.md`). The incoming index's individual write
+  cost has not been isolated; the bulk-write benchmark includes it in all variants.
+* **Audit identity (F12):** a missing `X-Admin-Id` is still recorded as `admin:unknown`.
+* **Performance scope:** the statement index was re-measured on PostgreSQL 15.20: 7.07 s with it vs
+  6.69 s without it, about **5.7% longer writes** relative to the no-index baseline. The older 1.5%
+  estimate and the review's roughly 11% came from different runs; costs depend on workload and hardware.
 * **Real LLM provider (F7):** not exercised end to end (no API key was available).
 
 ## What I would do next

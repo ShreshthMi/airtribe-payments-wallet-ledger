@@ -1,6 +1,6 @@
 # Performance: query plans, pagination and the cost of indexes
 
-All numbers come from one laptop-class container running PostgreSQL 15 (default settings), against a database seeded with
+The original plans below came from a laptop-class PostgreSQL 15 container, against a database seeded with
 `python -m scripts.seed --transfers 500000` (**1,000,000 ledger entries**) plus one "hot" wallet with 120,000 entries
 added by [`scripts/perf_explain.py`](../scripts/perf_explain.py) (1,240,000 entries in total). Reproduce with:
 
@@ -56,18 +56,22 @@ page). Cursor pages are also stable when new entries arrive, while OFFSET pages 
 ## The cost of indexes on writes
 
 [`scripts/index_write_cost.py`](../scripts/index_write_cost.py) inserts 100,000 balanced transfers (200,000 entries) in a
-transaction that is rolled back, with different indexes and triggers dropped inside the transaction:
+transaction that is rolled back, with different indexes and triggers dropped inside the transaction.
+Re-measured 2026-12-12 on PostgreSQL 15.20 / arm64 under Compose, a dedicated 500,000-transfer /
+1,000,000-entry seed; best of three for each variant, including commit-time checks.
+The incoming transfer index stays present in every variant:
 
 | variant | 200,000 entries + commit-time checks | entries/sec |
 |---|---|---|
-| all indexes | 13.96 s | 14,325 |
-| without ledger_entries_account_created_idx | 13.75 s | 14,549 |
-| without the deferred balance trigger (indexes kept) | 9.07 s | 22,060 |
-| without both secondary indexes (and no balance trigger) | 8.40 s | 23,803 |
+| all indexes | 7.07 s | 28,295 |
+| without ledger_entries_account_created_idx | 6.69 s | 29,887 |
+| without the deferred balance trigger (indexes kept) | 4.21 s | 47,504 |
+| without both secondary indexes (and no balance trigger) | 3.81 s | 52,538 |
 
-* The statement index `ledger_entries_account_created_idx` costs only ~1.5% on this bulk insert (sequential keys),
+* The statement index `ledger_entries_account_created_idx` adds about **5.7% elapsed time** relative to the no-statement-index baseline on this bulk insert
+  (`7.07 / 6.69 - 1`; sequential keys),
   more under real random-account traffic. It is worth it: without it every statement page and every Q&A query would scan.
-* The biggest write cost is the **deferred balance trigger** (about 35% of insert time), which re-sums each transfer's
+* The biggest write cost is the **deferred balance trigger** (about 40% of this insert time), which re-sums each transfer's
   entries at commit. We keep it because it makes an unbalanced transfer impossible to commit even if application code
   has a bug. At much higher volume it could become a statement-level check or move to the nightly job.
 * Indexes we deliberately did **not** add: `ledger_entries (direction)` (two values, useless), `ledger_entries (created_at)`
@@ -426,3 +430,113 @@ Execution Time: 0.045 ms
 | UNVERIFIED_KYC_LARGE | 0.000 |
 | AMOUNT_SPIKE | 0.093 |
 | All rules, including risk_rules load | 0.237 |
+
+## F11: recent incoming and outgoing transfers, before and after
+
+Same PostgreSQL 15.20 Compose seed: exactly 500,000 transfers / 1,000,000 ledger entries.
+Reproduce with `python -m scripts.review_performance <dsn>` against a dedicated seeded database.
+Each query was warmed once; full EXPLAIN ANALYZE / BUFFERS follows. The index is dropped only
+inside a rolled-back transaction and its restoration is asserted. No planner switches were forced.
+The original OR query without an incoming index took 12.804 ms; the new UNION query without that
+index took 13.571 ms; with `transfers_to_created_idx` it took 0.059 ms. The same query
+therefore sped up about 230×, reducing buffer touches from 7,880 to 28. These are local query
+measurements, not a throughput guarantee. The incoming index's separate write cost remains unmeasured.
+
+### F11 before: original OR query, no incoming index
+
+```text
+Limit (actual time=11.084..12.784 rows=10 loops=1)
+  Buffers: shared hit=3321 read=4545
+  ->  Gather Merge (actual time=11.083..12.782 rows=10 loops=1)
+        Workers Planned: 2
+        Workers Launched: 2
+        Buffers: shared hit=3321 read=4545
+        ->  Sort (actual time=9.704..9.705 rows=9 loops=3)
+              Sort Key: created_at DESC, id DESC
+              Sort Method: top-N heapsort  Memory: 27kB
+              Buffers: shared hit=3321 read=4545
+              Worker 0:  Sort Method: top-N heapsort  Memory: 27kB
+              Worker 1:  Sort Method: top-N heapsort  Memory: 27kB
+              ->  Parallel Seq Scan on transfers (actual time=0.083..9.594 rows=187 loops=3)
+                    Filter: ((from_account_id = '219'::bigint) OR (to_account_id = '219'::bigint))
+                    Rows Removed by Filter: 166480
+                    Buffers: shared hit=3233 read=4545
+Planning:
+  Buffers: shared hit=2
+Planning Time: 0.074 ms
+Execution Time: 12.804 ms
+```
+
+### F11 two-sided UNION query, no incoming index
+
+```text
+Limit (actual time=11.849..13.536 rows=10 loops=1)
+  Buffers: shared hit=3527 read=4353
+  ->  Merge Append (actual time=11.848..13.534 rows=10 loops=1)
+        Sort Key: transfers.created_at DESC, transfers.id DESC
+        Buffers: shared hit=3527 read=4353
+        ->  Limit (actual time=0.024..0.026 rows=6 loops=1)
+              Buffers: shared hit=14
+              ->  Incremental Sort (actual time=0.024..0.025 rows=6 loops=1)
+                    Sort Key: transfers.created_at DESC, transfers.id DESC
+                    Presorted Key: transfers.created_at
+                    Full-sort Groups: 1  Sort Method: quicksort  Average Memory: 26kB  Peak Memory: 26kB
+                    Buffers: shared hit=14
+                    ->  Index Scan using transfers_from_created_idx on transfers (actual time=0.012..0.019 rows=11 loops=1)
+                          Index Cond: (from_account_id = '219'::bigint)
+                          Buffers: shared hit=14
+        ->  Limit (actual time=11.822..13.506 rows=5 loops=1)
+              Buffers: shared hit=3513 read=4353
+              ->  Gather Merge (actual time=11.822..13.505 rows=5 loops=1)
+                    Workers Planned: 2
+                    Workers Launched: 2
+                    Buffers: shared hit=3513 read=4353
+                    ->  Sort (actual time=8.798..8.799 rows=8 loops=3)
+                          Sort Key: transfers_1.created_at DESC, transfers_1.id DESC
+                          Sort Method: top-N heapsort  Memory: 27kB
+                          Buffers: shared hit=3513 read=4353
+                          Worker 0:  Sort Method: top-N heapsort  Memory: 27kB
+                          Worker 1:  Sort Method: top-N heapsort  Memory: 27kB
+                          ->  Parallel Seq Scan on transfers transfers_1 (actual time=0.032..8.717 rows=86 loops=3)
+                                Filter: (to_account_id = '219'::bigint)
+                                Rows Removed by Filter: 166580
+                                Buffers: shared hit=3425 read=4353
+Planning:
+  Buffers: shared hit=4
+Planning Time: 0.110 ms
+Execution Time: 13.571 ms
+```
+
+### F11 after: two-sided UNION query with transfers_to_created_idx
+
+```text
+Limit (actual time=0.035..0.037 rows=10 loops=1)
+  Buffers: shared hit=28
+  ->  Merge Append (actual time=0.034..0.036 rows=10 loops=1)
+        Sort Key: transfers.created_at DESC, transfers.id DESC
+        Buffers: shared hit=28
+        ->  Limit (actual time=0.014..0.015 rows=6 loops=1)
+              Buffers: shared hit=14
+              ->  Incremental Sort (actual time=0.014..0.014 rows=6 loops=1)
+                    Sort Key: transfers.created_at DESC, transfers.id DESC
+                    Presorted Key: transfers.created_at
+                    Full-sort Groups: 1  Sort Method: quicksort  Average Memory: 26kB  Peak Memory: 26kB
+                    Buffers: shared hit=14
+                    ->  Index Scan using transfers_from_created_idx on transfers (actual time=0.007..0.010 rows=11 loops=1)
+                          Index Cond: (from_account_id = '219'::bigint)
+                          Buffers: shared hit=14
+        ->  Limit (actual time=0.020..0.020 rows=5 loops=1)
+              Buffers: shared hit=14
+              ->  Incremental Sort (actual time=0.020..0.020 rows=5 loops=1)
+                    Sort Key: transfers_1.created_at DESC, transfers_1.id DESC
+                    Presorted Key: transfers_1.created_at
+                    Full-sort Groups: 1  Sort Method: quicksort  Average Memory: 26kB  Peak Memory: 26kB
+                    Buffers: shared hit=14
+                    ->  Index Scan using transfers_to_created_idx on transfers transfers_1 (actual time=0.006..0.008 rows=11 loops=1)
+                          Index Cond: (to_account_id = '219'::bigint)
+                          Buffers: shared hit=14
+Planning:
+  Buffers: shared hit=4
+Planning Time: 0.065 ms
+Execution Time: 0.059 ms
+```
