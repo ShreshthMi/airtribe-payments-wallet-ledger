@@ -38,16 +38,20 @@ CHECKS: dict[str, str] = {
                   FROM ledger_entries) s
          WHERE d <> c""",
 
-    # 2. Every transfer balances: its debits equal its credits.
+    # 2. Every transfer balances: its debits equal its credits, and both equal the
+    #    transfer's amount (so an amount edited after posting is caught here too).
     "transfer_balance": """
-        SELECT 'transfer', transfer_id,
-               SUM(amount) FILTER (WHERE direction = 'debit'),
-               SUM(amount) FILTER (WHERE direction = 'credit'),
-               jsonb_build_object('entries', COUNT(*))
-          FROM ledger_entries
-         GROUP BY transfer_id
-        HAVING COALESCE(SUM(amount) FILTER (WHERE direction = 'debit'), 0)
-            <> COALESCE(SUM(amount) FILTER (WHERE direction = 'credit'), 0)""",
+        SELECT 'transfer', e.transfer_id,
+               SUM(e.amount) FILTER (WHERE e.direction = 'debit'),
+               SUM(e.amount) FILTER (WHERE e.direction = 'credit'),
+               jsonb_build_object('entries', COUNT(*), 'amount', MAX(t.amount))
+          FROM ledger_entries e
+          LEFT JOIN transfers t ON t.id = e.transfer_id
+         GROUP BY e.transfer_id
+        HAVING COALESCE(SUM(e.amount) FILTER (WHERE e.direction = 'debit'), 0)
+            <> COALESCE(SUM(e.amount) FILTER (WHERE e.direction = 'credit'), 0)
+            OR (MAX(t.amount) IS NOT NULL
+                AND COALESCE(SUM(e.amount) FILTER (WHERE e.direction = 'debit'), 0) <> MAX(t.amount))""",
 
     # 3. Stored balances are right: accounts.balance = credits - debits.
     "stored_balance": """
@@ -87,24 +91,21 @@ CHECKS: dict[str, str] = {
           FROM ledger_entries e
          WHERE NOT EXISTS (SELECT 1 FROM transfers t WHERE t.id = e.transfer_id)""",
 
-    # 6. The entries say what the transfer says: exactly one debit of `amount` on
-    #    from_account_id and one credit of `amount` on to_account_id. Catches money
-    #    posted to the wrong account, and a transfer row edited after posting.
+    # 6. Every entry is on the side the transfer names: debits only on its
+    #    from_account_id, credits only on its to_account_id. Catches money posted to the
+    #    wrong account. Amount mismatches are transfer_balance's job, so one corruption
+    #    is not reported twice.
     "entries_match_transfer": """
-        SELECT 'transfer', t.id, t.amount,
-               COALESCE(SUM(e.amount) FILTER (WHERE e.direction = 'credit' AND e.account_id = t.to_account_id), 0),
+        SELECT 'transfer', t.id, 0::bigint, COUNT(*),
                jsonb_build_object(
-                   'entries', COUNT(*),
                    'from_account_id', t.from_account_id, 'to_account_id', t.to_account_id,
-                   'debit_on_from', COALESCE(SUM(e.amount) FILTER (WHERE e.direction = 'debit' AND e.account_id = t.from_account_id), 0),
-                   'credit_on_to', COALESCE(SUM(e.amount) FILTER (WHERE e.direction = 'credit' AND e.account_id = t.to_account_id), 0),
-                   'accounts', jsonb_agg(DISTINCT e.account_id))
-          FROM transfers t
-          JOIN ledger_entries e ON e.transfer_id = t.id
-         GROUP BY t.id
-        HAVING COUNT(*) <> 2
-            OR COUNT(*) FILTER (WHERE e.direction = 'debit'  AND e.account_id = t.from_account_id AND e.amount = t.amount) <> 1
-            OR COUNT(*) FILTER (WHERE e.direction = 'credit' AND e.account_id = t.to_account_id   AND e.amount = t.amount) <> 1""",
+                   'misposted', jsonb_agg(jsonb_build_object(
+                       'entry_id', e.id, 'account_id', e.account_id, 'direction', e.direction) ORDER BY e.id))
+          FROM ledger_entries e
+          JOIN transfers t ON t.id = e.transfer_id
+         WHERE (e.direction = 'debit'  AND e.account_id <> t.from_account_id)
+            OR (e.direction = 'credit' AND e.account_id <> t.to_account_id)
+         GROUP BY t.id""",
 
     # 7. The status on the transfer is the last status in its audit trail.
     "status_matches_history": """

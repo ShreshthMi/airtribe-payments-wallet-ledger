@@ -3,9 +3,10 @@
 The rule already made the decision (hold or flag). The LLM only writes a
 two-sentence explanation and a label, which we validate before saving.
 Transfer notes are passed as JSON data inside <data> tags and the system
-prompt tells the model they are untrusted. Only notes the flagged wallet's owner
-wrote are passed; notes on inbound transfers were written by other people and
-are left out (they are a prompt-injection surface and not needed to explain a rule).
+prompt tells the model they are untrusted. Each of the wallet's last 10 transfers
+(sent and received) is labelled with who wrote its note: `note_written_by` is
+"wallet_owner" for transfers the wallet sent and "sender" (another person) for
+transfers it received, so a third party's note is never mistaken for the owner's.
 
 Runs on a dedicated connection in autocommit mode, in batches of `batch` flags:
 no transaction (and no pooled connection) is held while the LLM is thinking.
@@ -58,10 +59,12 @@ async def _connection(pool: asyncpg.Pool | None):
 
 RECENT_SQL = """
 SELECT * FROM (
-    (SELECT id, type, status, amount, from_account_id, to_account_id, note, created_at
+    (SELECT id, type, status, amount, from_account_id, to_account_id, 'sent' AS direction,
+            note, 'wallet_owner' AS note_written_by, created_at
        FROM transfers WHERE from_account_id = $1 ORDER BY created_at DESC, id DESC LIMIT 10)
     UNION ALL
-    (SELECT id, type, status, amount, from_account_id, to_account_id, NULL AS note, created_at
+    (SELECT id, type, status, amount, from_account_id, to_account_id, 'received' AS direction,
+            note, 'sender' AS note_written_by, created_at
        FROM transfers WHERE to_account_id = $1 ORDER BY created_at DESC, id DESC LIMIT 10)
 ) r
 ORDER BY created_at DESC, id DESC
@@ -69,8 +72,8 @@ LIMIT 10"""
 
 
 async def explain_pending(pool: asyncpg.Pool | None = None, llm: LLM | None = None,
-                          since_hours: int = 7 * 24, batch: int = 100) -> dict:
-    """Explain every unexplained flag from the last `since_hours` (a missed night is caught up)."""
+                          since_hours: int = 24, batch: int = 100) -> dict:
+    """Explain every unexplained flag raised in the last `since_hours` (by default: that day's flags)."""
     global _running_here
     if _running_here:
         raise AlreadyRunning()

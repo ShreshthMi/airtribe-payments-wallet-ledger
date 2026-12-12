@@ -87,9 +87,10 @@ reconciliation_mismatches(id PK, run_id FK->reconciliation_runs, check_name, ent
 `transfers` keeps `from_account_id` / `to_account_id` even though the entries also say which accounts moved: a **held**
 transfer has no entries yet (it moves no money until released), so the requested source and destination must live on
 the transfer itself. The entries are the postings that actually happened. They must agree: the commit-time trigger
-refuses a transfer whose entries are not exactly a debit of `amount` on `from_account_id` and a credit of `amount` on
-`to_account_id`, the transfer row cannot be rewritten afterwards, and the reconciliation check `entries_match_transfer`
-reports any disagreement that got in anyway (for example with triggers bypassed).
+refuses a transfer unless every debit is on `from_account_id`, every credit is on `to_account_id`, and debits = credits =
+`amount` (two or more entries); the transfer row cannot be rewritten afterwards; and reconciliation reports any
+disagreement that got in anyway, for example with triggers bypassed (`entries_match_transfer` for the accounts,
+`transfer_balance` for the amounts).
 
 ## 4. ER diagram
 
@@ -215,7 +216,7 @@ erDiagram
 | A user wallet's balance never goes below zero | `accounts_user_wallet_non_negative CHECK (kind = 'system' OR balance >= 0)`; system accounts may go negative |
 | A wallet has an owner, a system account does not | `accounts_owner_matches_kind` CHECK |
 | Ledger entries can be inserted but never updated or deleted | `BEFORE UPDATE OR DELETE` row trigger and `BEFORE TRUNCATE` statement trigger raising an error (`forbid_mutation`) |
-| Every posted transfer is exactly one debit of `amount` on `from_account_id` and one credit of `amount` on `to_account_id` (so debits = credits = amount) | `DEFERRABLE INITIALLY DEFERRED` constraint trigger `ledger_entries_balanced`, checked at COMMIT (function redefined in 004) |
+| A posted transfer has two or more entries: debits only on `from_account_id`, credits only on `to_account_id`, debits = credits = `amount` | `DEFERRABLE INITIALLY DEFERRED` constraint trigger `ledger_entries_balanced`, checked at COMMIT (function redefined in 004) |
 | A transfer's instruction (type, amount, accounts, parent, initiator, note, created_at) never changes; status only moves `held -> completed`, `held -> rejected` or `completed -> reversed`; transfers are never deleted | `BEFORE UPDATE` trigger `transfers_guard_update`, `BEFORE DELETE` / `BEFORE TRUNCATE` triggers (`forbid_mutation`), all in 004 |
 | A transfer is reversed at most once | partial unique index `transfers_one_reversal_per_original` |
 | Reversals and fees always point to a parent, nothing else does | `transfers_parent_iff_derived` CHECK |

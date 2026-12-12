@@ -50,7 +50,7 @@ an `X-Admin-Id` that is written to the audit log.
 | `POST /transfers` | Send money `{from_wallet_id, to_wallet_id, amount, note?}`; 201 completed, 202 held for review |
 | `POST /wallets/{id}/withdraw` | Withdraw `{amount}` (wallet -> cash-out, plus a Rs 5 fee transfer to fee revenue) |
 | `GET /wallets/{id}/balance` | Current balance |
-| `GET /wallets/{id}/statement?limit=&offset=` or `?limit=&cursor=` | Entries newest first (`ORDER BY created_at DESC, id DESC`); every page returns `next_cursor`. `offset` is capped at 10,000: go deeper with the cursor |
+| `GET /wallets/{id}/statement?limit=&offset=` or `?limit=&cursor=` | Entries newest first (`ORDER BY created_at DESC, id DESC`); every page returns `next_cursor` |
 | `GET /transfers/{id}` | Transfer with its ledger entries. The sender and admins also see its risk flags and the full status history (who changed it and why); the receiver sees only each status and when |
 | `POST /transfers/{id}/cancel` | The sender withdraws their own held transfer (it becomes `rejected`; no money had moved) |
 | `POST /users/{id}/statement/ask` | `{question}` in plain English; answer + the transfer ids behind it |
@@ -61,7 +61,7 @@ an `X-Admin-Id` that is written to the audit log.
 | `POST /admin/users/{id}/kyc` | Set KYC status |
 
 Every error, everywhere, has one shape: `{"code": "INSUFFICIENT_FUNDS", "message": "...", "request_id": "..."}`.
-Bad input is a 4xx in that shape, never a 500: ids beyond `BIGINT` and negative limits are 400 `VALIDATION_ERROR`, as is
+Bad input is a 4xx in that shape, never a 500: ids and offsets beyond `BIGINT` and negative limits are 400 `VALIDATION_ERROR`, as is
 a NUL character in any text field; an `X-User-Id` that names no user is 404 `USER_NOT_FOUND`; two sign-ups racing for
 the same email get one 201 and 409 `USER_EXISTS`. A request that cannot get a database connection within 5 s gets
 503 `SERVICE_BUSY`.
@@ -176,11 +176,12 @@ dedicated connections, and save the response at the end; a retry that arrives me
 ### Milestone 4: reconciliation
 
 All checks are plain SQL in [`app/reconciliation.py`](app/reconciliation.py) and run in **one REPEATABLE READ
-transaction**: everything balances; every transfer balances (`GROUP BY transfer_id HAVING`); stored balance = computed;
+transaction**: everything balances; every transfer balances (`GROUP BY transfer_id HAVING`: debits = credits = the
+transfer's amount); stored balance = computed;
 no wallet's computed balance below zero; nothing orphaned (completed transfers with no entries, held/rejected transfers
-with entries, entries with no transfer); every posted transfer's entries are exactly a debit of its amount on its source
-and a credit of its amount on its destination (`entries_match_transfer`); and every transfer's status is the last status
-in its audit trail (`status_matches_history`). It writes one `reconciliation_runs` row per run and one
+with entries, entries with no transfer); every entry is on the side its transfer names, debits only on its source and
+credits only on its destination (`entries_match_transfer`); and every transfer's status is the last status in its audit
+trail (`status_matches_history`). It writes one `reconciliation_runs` row per run and one
 `reconciliation_mismatches` row per problem, and never fixes anything. A `job_locks` row taken with
 `SELECT ... FOR UPDATE NOWAIT` ensures one run at a time (a second run exits; the API returns 409), and within one
 process a second run is refused before it even connects. A run uses two dedicated connections of its own, never the
@@ -191,11 +192,11 @@ In the acceptance test (10,000 seeded transfers; one entry's amount changed, one
 changed) the report names exactly the transfers and accounts behind those three corruptions and nothing else. A
 corruption is reported by every check it genuinely breaks: the changed entry shows up as an unbalanced transfer and a
 wrong stored balance on its account; the deleted credit likewise; the edited balance only as a stored-balance mismatch;
-and the first two together make the global debit/credit totals disagree (one ledger-level row). The changed entry and
-the deleted credit also leave their transfers without a matching debit/credit pair (`entries_match_transfer`). The test
-asserts that exact set of eight rows. A second test tampers with triggers bypassed (an inflated transfer amount, a
-credit posted to the wrong wallet, a status jump with no audit row) and each is reported, with no false positives on a
-clean seeded database.
+and the first two together make the global debit/credit totals disagree (one ledger-level row). The test asserts that
+exact set of six rows; the later checks add none, because `entries_match_transfer` only looks at which account an entry
+is on and amount mismatches stay with `transfer_balance`. A second test tampers with triggers bypassed (an inflated
+transfer amount, a credit posted to the wrong wallet, a status jump with no audit row) and each is reported once, with
+no false positives on a clean seeded database.
 
 **Which checks can afford a full scan?** All of the reconciliation checks: each one must look at every entry by
 definition, a parallel sequential scan of 1.24M entries takes 80 to 260 ms, and the original seven checks finish in
@@ -227,11 +228,11 @@ wallet is frozen at that moment, the release returns 422 (`INSUFFICIENT_FUNDS` /
 **stays held**, so a later release (with a new key) can succeed once the user tops up; rejecting is always an explicit
 decision (admin `reject` or sender `cancel`). Every status change lands in `transfer_status_changes` with who and when.
 
-The LLM never decides anything. Nightly, each unexplained flag from the last 7 days (so a missed night is caught up) is
-sent to it, in batches of 100, with the rule and the wallet's last 10 transfers as JSON inside `<data>` tags. Notes are
-included only on transfers the wallet itself sent: notes on incoming transfers were written by other people, so they
-are left out. The explainer runs on its own connection with no transaction open while the model thinks. The system
-prompt says everything in `<data>` is untrusted data; we neutralise
+The LLM never decides anything. Nightly, each flag raised that day is sent to it, in batches of 100, with the rule and
+the wallet's last 10 transfers (sent and received) as JSON inside `<data>` tags. Each transfer says whether the wallet
+sent or received it and who wrote its note (`note_written_by`: `wallet_owner`, or `sender` for another person's note
+on an incoming transfer). The explainer runs on its own connection with no transaction open while the model thinks.
+The system prompt says everything in `<data>` is untrusted data; we neutralise
 any `</data>` in notes, and the reply must validate as exactly `{explanation, label}` with a label from
 `likely_ok | review | likely_fraud`, otherwise it is discarded. For statement Q&A the LLM only turns the question into
 `{"type", "counterparty", "from", "to"}`; our code validates it strictly (unknown keys, bad types, bad dates or a

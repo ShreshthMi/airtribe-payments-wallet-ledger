@@ -7,28 +7,24 @@
 -- 001 is never edited; this migration replaces the trigger function and adds new triggers.
 
 ------------------------------------------------------------------------------
--- 1. Every posted transfer has exactly two entries: a debit of `amount` on
---    from_account_id and a credit of `amount` on to_account_id. Fees and
---    reversals are separate transfers with their own two legs, so this holds
---    for every transfer type. Still checked at COMMIT (deferred).
+-- 1. A posted transfer writes two or more entries; every debit is on its
+--    from_account_id, every credit is on its to_account_id, and
+--    debits = credits = amount. Still checked at COMMIT (deferred).
 ------------------------------------------------------------------------------
 CREATE OR REPLACE FUNCTION assert_transfer_balanced() RETURNS trigger LANGUAGE plpgsql AS $$
 DECLARE
-    v_debits      BIGINT;
-    v_credits     BIGINT;
-    v_entries     BIGINT;
-    v_debit_ok    BIGINT;
-    v_credit_ok   BIGINT;
-    t             RECORD;
+    v_debits    BIGINT;
+    v_credits   BIGINT;
+    v_misposted BIGINT;
+    t           RECORD;
 BEGIN
     SELECT amount, from_account_id, to_account_id INTO t FROM transfers WHERE id = NEW.transfer_id;
 
     SELECT COALESCE(SUM(amount) FILTER (WHERE direction = 'debit'), 0),
            COALESCE(SUM(amount) FILTER (WHERE direction = 'credit'), 0),
-           COUNT(*),
-           COUNT(*) FILTER (WHERE direction = 'debit'  AND account_id = t.from_account_id AND amount = t.amount),
-           COUNT(*) FILTER (WHERE direction = 'credit' AND account_id = t.to_account_id   AND amount = t.amount)
-      INTO v_debits, v_credits, v_entries, v_debit_ok, v_credit_ok
+           COUNT(*) FILTER (WHERE (direction = 'debit'  AND account_id <> t.from_account_id)
+                               OR (direction = 'credit' AND account_id <> t.to_account_id))
+      INTO v_debits, v_credits, v_misposted
       FROM ledger_entries
      WHERE transfer_id = NEW.transfer_id;
 
@@ -37,9 +33,9 @@ BEGIN
             NEW.transfer_id, v_debits, v_credits, t.amount
             USING ERRCODE = 'check_violation';
     END IF;
-    IF v_entries <> 2 OR v_debit_ok <> 1 OR v_credit_ok <> 1 THEN
-        RAISE EXCEPTION 'transfer % entries do not match it: expected a debit of % on account % and a credit of % on account %, found % entries',
-            NEW.transfer_id, t.amount, t.from_account_id, t.amount, t.to_account_id, v_entries
+    IF v_misposted > 0 THEN
+        RAISE EXCEPTION 'transfer % entries do not match it: debits must be on account %, credits on account %; % entries are not',
+            NEW.transfer_id, t.from_account_id, t.to_account_id, v_misposted
             USING ERRCODE = 'check_violation';
     END IF;
     RETURN NULL;

@@ -1,6 +1,6 @@
 """Background worker: runs the nightly job at RECON_DAILY_AT (Asia/Kolkata).
 
-Nightly job = reconciliation -> LLM explanations for unexplained flags (last 7 days) ->
+Nightly job = reconciliation -> LLM explanations for the day's flags ->
 delete idempotency keys older than 24 hours. Each step runs even if an earlier one fails. Running two workers is safe: the
 reconciliation's job_locks row (FOR UPDATE NOWAIT) lets only one run at a time.
 """

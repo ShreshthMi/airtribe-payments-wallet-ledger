@@ -22,8 +22,7 @@ from app.idempotency import error_body, run_idempotent, run_idempotent_detached
 from app.llm import LLMUnavailable, get_llm
 
 MAX_AMOUNT = 10**12  # sanity cap: 10^12 paise = Rs 1,000 crore
-INT64_MAX = 2**63 - 1  # every id is a Postgres BIGINT
-MAX_OFFSET = 10_000    # deeper pages: use the cursor (docs/performance.md)
+INT64_MAX = 2**63 - 1  # every id is a Postgres BIGINT (and OFFSET takes a BIGINT)
 
 Id = Annotated[int, Path(ge=1, le=INT64_MAX)]
 
@@ -295,7 +294,7 @@ SELECT e.id, e.transfer_id, e.direction, e.amount, e.created_at,
 async def statement(
     wallet_id: Id,
     limit: int = Query(20, ge=1, le=100),
-    offset: int = Query(0, ge=0, le=MAX_OFFSET),
+    offset: int = Query(0, ge=0, le=INT64_MAX),
     cursor: str | None = None,
     x_user_id: str | None = Header(None),
 ):
