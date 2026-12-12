@@ -90,5 +90,7 @@ async def test_every_error_has_one_shape(api, client):
         await client.get(f"/wallets/{w}/balance", headers={"X-User-Id": str(u + 1)}),   # 403
         await client.get("/wallets/999999999/balance", headers={"X-User-Id": str(u)}),  # 404
         await client.post("/transfers", headers={**key(), "X-User-Id": str(u)}, json={"amount": -5}),  # 400
+        await client.get("/no/such/route"),                                               # 404 (router)
+        await client.delete(f"/wallets/{w}/balance"),                                     # 405
     ]:
         assert set(r.json()) == {"code", "message", "request_id"}, r.text

@@ -11,6 +11,7 @@ from datetime import datetime
 from fastapi import FastAPI, Header, Query, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
+from starlette.exceptions import HTTPException as StarletteHTTPException
 from pydantic import BaseModel, ConfigDict, Field, StrictInt
 
 from app import config, db, flag_explainer, ledger, reconciliation, statement_qa
@@ -45,6 +46,13 @@ async def request_id_middleware(request: Request, call_next):
 @app.exception_handler(ApiError)
 async def api_error_handler(request: Request, exc: ApiError):
     return JSONResponse(error_body(exc, request.state.request_id), status_code=exc.status)
+
+
+@app.exception_handler(StarletteHTTPException)
+async def http_error_handler(request: Request, exc: StarletteHTTPException):
+    code = {404: "NOT_FOUND", 405: "METHOD_NOT_ALLOWED"}.get(exc.status_code, "HTTP_ERROR")
+    return JSONResponse({"code": code, "message": str(exc.detail), "request_id": request.state.request_id},
+                        status_code=exc.status_code)
 
 
 @app.exception_handler(RequestValidationError)
