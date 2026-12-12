@@ -205,7 +205,7 @@ async def test_unverified_kyc_large_is_held_verified_is_not(api, client, pool):
     assert "UNVERIFIED_KYC_LARGE" not in {f["rule"] for f in r.json()["risk_flags"]}
 
 
-async def test_rejected_kyc_cannot_send_or_top_up_but_can_withdraw(api, client, pool):
+async def test_rejected_kyc_cannot_send_top_up_or_withdraw(api, client, pool):
     u, src = await api.user_with_wallet("Kyc Rejected", balance=10_000)
     _, dst = await api.user_with_wallet("Kyc Rejected Dst")
     await set_kyc(client, u, "rejected")
@@ -214,8 +214,8 @@ async def test_rejected_kyc_cannot_send_or_top_up_but_can_withdraw(api, client, 
     r = await client.post(f"/wallets/{src}/topup", headers={**key(), "X-User-Id": str(u)}, json={"amount": 100})
     assert r.status_code == 403
     r = await client.post(f"/wallets/{src}/withdraw", headers={**key(), "X-User-Id": str(u)}, json={"amount": 1_000})
-    assert r.status_code == 201
-    assert await balance(pool, src) == 10_000 - 1_000 - 500
+    assert r.status_code == 403 and r.json()["code"] == "KYC_REJECTED"
+    assert await balance(pool, src) == 10_000
 
 
 async def test_frozen_wallet_cannot_send_or_receive(api, pool):

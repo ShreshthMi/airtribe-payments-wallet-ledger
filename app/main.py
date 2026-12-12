@@ -98,6 +98,13 @@ def admin(token: str | None, admin_id: str | None) -> str:
     return admin_id or "unknown"
 
 
+def admin_write(token: str | None, admin_id: str | None) -> str:
+    admin(token, admin_id)
+    if not admin_id or not admin_id.strip():
+        raise ApiError(400, "ADMIN_ID_REQUIRED", "Send X-Admin-Id for an admin write")
+    return admin_id.strip()
+
+
 async def wallet_for_caller(conn, wallet_id: int, user_id: int):
     row = await conn.fetchrow(
         "SELECT id, user_id, name, currency, balance, status, created_at FROM accounts WHERE id = $1 AND kind = 'user_wallet'",
@@ -221,7 +228,7 @@ async def get_user(user_id: Id, x_user_id: str | None = Header(None)):
 @app.post("/admin/users/{user_id}/kyc")
 async def set_kyc(user_id: Id, body: KycUpdate, request: Request,
                   x_admin_token: str | None = Header(None), x_admin_id: str | None = Header(None)):
-    admin(x_admin_token, x_admin_id)
+    admin_write(x_admin_token, x_admin_id)
 
     async def handler(conn):
         row = await conn.fetchrow(
@@ -469,7 +476,7 @@ async def admin_list_transfers(status: str = Query("held", pattern="^(held|compl
 @app.post("/admin/transfers/{transfer_id}/release")
 async def admin_release(transfer_id: Id, request: Request,
                         x_admin_token: str | None = Header(None), x_admin_id: str | None = Header(None)):
-    who = admin(x_admin_token, x_admin_id)
+    who = admin_write(x_admin_token, x_admin_id)
     return await run_idempotent(request, None, {"transfer_id": transfer_id},
                                 lambda conn: ledger.release_held(conn, transfer_id=transfer_id, admin=who))
 
@@ -477,7 +484,7 @@ async def admin_release(transfer_id: Id, request: Request,
 @app.post("/admin/transfers/{transfer_id}/reject")
 async def admin_reject(transfer_id: Id, body: AdminReason, request: Request,
                        x_admin_token: str | None = Header(None), x_admin_id: str | None = Header(None)):
-    who = admin(x_admin_token, x_admin_id)
+    who = admin_write(x_admin_token, x_admin_id)
     return await run_idempotent(request, None, body.model_dump(),
                                 lambda conn: ledger.reject_held(conn, transfer_id=transfer_id, admin=who, reason=body.reason))
 
@@ -486,7 +493,7 @@ async def admin_reject(transfer_id: Id, body: AdminReason, request: Request,
 @app.post("/transfers/{transfer_id}/reverse", status_code=201)
 async def admin_reverse(transfer_id: Id, body: AdminReason, request: Request,
                         x_admin_token: str | None = Header(None), x_admin_id: str | None = Header(None)):
-    who = admin(x_admin_token, x_admin_id)
+    who = admin_write(x_admin_token, x_admin_id)
     return await run_idempotent(request, None, body.model_dump(),
                                 lambda conn: ledger.reverse(conn, transfer_id=transfer_id, admin=who, reason=body.reason))
 
@@ -516,7 +523,7 @@ async def admin_risk_queue(limit: int = Query(50, ge=1, le=200),
 @app.post("/admin/risk/{transfer_id}/decision")
 async def admin_risk_decision(transfer_id: Id, body: RiskDecision, request: Request,
                               x_admin_token: str | None = Header(None), x_admin_id: str | None = Header(None)):
-    who = admin(x_admin_token, x_admin_id)
+    who = admin_write(x_admin_token, x_admin_id)
     if body.decision == "release":
         handler = lambda conn: ledger.release_held(conn, transfer_id=transfer_id, admin=who, reason=body.reason)
     else:
@@ -528,7 +535,7 @@ async def admin_risk_decision(transfer_id: Id, body: RiskDecision, request: Requ
 @app.post("/admin/reconciliation/run", status_code=202)
 async def admin_run_reconciliation(request: Request, x_admin_token: str | None = Header(None),
                                    x_admin_id: str | None = Header(None)):
-    who = admin(x_admin_token, x_admin_id)
+    who = admin_write(x_admin_token, x_admin_id)
 
     async def job():
         try:
@@ -553,7 +560,7 @@ async def admin_get_run(run_id: Id, x_admin_token: str | None = Header(None), x_
 @app.post("/admin/risk-flags/explain")
 async def admin_explain_flags(request: Request, x_admin_token: str | None = Header(None),
                               x_admin_id: str | None = Header(None)):
-    admin(x_admin_token, x_admin_id)
+    admin_write(x_admin_token, x_admin_id)
 
     async def job():
         try:

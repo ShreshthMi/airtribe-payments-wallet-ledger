@@ -39,6 +39,7 @@ async def evaluate(
     to_account_id: int,
     amount: int,
     kyc_status: str | None = None,
+    same_owner: bool = False,
     timings: dict | None = None,
 ) -> list[Fired]:
     rules = await conn.fetch(
@@ -55,7 +56,7 @@ async def evaluate(
                 hit = {"amount": amount, "threshold": r["amount_threshold"]}
 
         elif r["code"] == "UNVERIFIED_KYC_LARGE":
-            if kyc_status != "verified" and amount >= r["amount_threshold"]:
+            if not same_owner and kyc_status != "verified" and amount >= r["amount_threshold"]:
                 hit = {"kyc_status": kyc_status, "amount": amount, "threshold": r["amount_threshold"]}
 
         elif r["code"] == "NEW_WALLET_LARGE":
@@ -87,7 +88,7 @@ async def evaluate(
                        "multiplier": r["amount_multiplier"], "window_seconds": r["window_seconds"]}
 
         elif r["code"] == "NEW_PAYEE_LARGE":
-            if transfer_type == "peer_transfer" and amount > r["amount_threshold"]:
+            if not same_owner and transfer_type == "peer_transfer" and amount > r["amount_threshold"]:
                 paid_before = await conn.fetchval(
                     """SELECT EXISTS (
                            SELECT 1 FROM transfers

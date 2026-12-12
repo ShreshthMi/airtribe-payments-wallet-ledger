@@ -38,7 +38,8 @@ Without Docker: run Postgres 15 locally, `pip install -r requirements-dev.txt`, 
 
 Every POST needs an `Idempotency-Key` header (a UUID) and amounts are integers in **paise**. Callers identify with
 `X-User-Id` (authentication is out of scope, see assumptions). Admin calls need `X-Admin-Token: dev-admin-token` and
-an `X-Admin-Id` that is written to the audit log.
+an `X-Admin-Id` that is written to the audit log. Every admin POST requires a nonblank identity
+(400 `ADMIN_ID_REQUIRED` if missing); admin reads need only the token.
 
 | Method and path | What it does |
 |---|---|
@@ -235,7 +236,8 @@ All six rules, including loading `risk_rules`, add **0.237 ms** per transfer in 
 Compose measurement (500,000 transfers, 200 warm evaluations with the source wallet locked; local timings vary).
 No completed outgoing history means AMOUNT_SPIKE does not fire. It excludes held, rejected, reversed, fee,
 reversal and top-up instructions from the average; thresholds and the 30-day window are table data. KYC also has a hard rule outside the risk table: a user whose KYC is `rejected` cannot top up or
-send money (403 `KYC_REJECTED`) but can still withdraw what they hold. A held transfer is written with
+send money or withdraw (403 `KYC_REJECTED`). Moves between wallets with the same owner skip
+`NEW_PAYEE_LARGE` and `UNVERIFIED_KYC_LARGE`; the other four rules still apply. A held transfer is written with
 status `held` and **no ledger entries**; the sender can cancel it (`POST /transfers/{id}/cancel`), and an admin release
 re-locks the accounts, re-checks the balance, and posts the entries (`completed`). If the money is short or either
 wallet is frozen at that moment, the release returns 422 (`INSUFFICIENT_FUNDS` / `ACCOUNT_NOT_ACTIVE`) and the transfer
@@ -314,15 +316,16 @@ on disk). The bonus cursor version, `WHERE (created_at, id) < ($ts, $id)`, seeks
 An adversarial review found the defects fixed in `tests/test_review_fixes.py`. These items from it are still open:
 
 * **Fraud-rule gaps (F9):** top-ups run no risk rules; nothing sums amounts, so many transfers just under a threshold
-  pass (structuring); a user whose KYC was rejected can still receive and withdraw; moving money between your own
-  wallets can be held as a "new payee".
+  pass (structuring); a user whose KYC was rejected can still receive. Rejected KYC now blocks withdrawal, and same-owner
+  transfers skip the new-payee and unverified-KYC rules.
 * **Lock order (F10):** system accounts (ids 1-3) are locked before user wallets, so a top-up waits on `cash_in`
   behind unrelated work. One slow wallet stalled an unrelated top-up for **2.7 s** in the review.
   Ascending `account_id` lock order is required by the brief and remains unchanged.
 * **Explainer index (F11):** the two-sided query measured 13.571 ms without `transfers_to_created_idx`
   and 0.059 ms with it on the 500k seed (plans in `docs/performance.md`). The incoming index's individual write
   cost has not been isolated; the bulk-write benchmark includes it in all variants.
-* **Audit identity (F12):** a missing `X-Admin-Id` is still recorded as `admin:unknown`.
+* **Audit identity (F12):** every admin write now requires `X-Admin-Id`. The shared token and caller-supplied
+  identity are still demonstration auth; they do not verify the real operator.
 * **Performance scope:** the statement index was re-measured on PostgreSQL 15.20: 7.07 s with it vs
   6.69 s without it, about **5.7% longer writes** relative to the no-index baseline. The older 1.5%
   estimate and the review's roughly 11% came from different runs; costs depend on workload and hardware.

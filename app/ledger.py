@@ -243,6 +243,7 @@ async def peer_transfer(
     fired = await risk.evaluate(
         conn, transfer_type="peer_transfer", source=locked[from_wallet_id],
         to_account_id=to_wallet_id, amount=amount, kyc_status=owner["kyc_status"],
+        same_owner=locked[from_wallet_id]["user_id"] == locked[to_wallet_id]["user_id"],
     )
     status = "held" if any(f.action == "hold" for f in fired) else "completed"
 
@@ -261,7 +262,7 @@ async def peer_transfer(
 
 
 async def withdraw(conn: asyncpg.Connection, *, user_id: int, wallet_id: int, amount: int) -> tuple[int, dict, int]:
-    owner = await _wallet_owned_by(conn, wallet_id, user_id, block_rejected_kyc=False)
+    owner = await _wallet_owned_by(conn, wallet_id, user_id)
     cash_out = await system_account_id(conn, "cash_out")
     fee_revenue = await system_account_id(conn, "fee_revenue")
     fee = await _withdrawal_fee(conn)
