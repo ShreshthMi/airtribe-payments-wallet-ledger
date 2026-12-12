@@ -56,7 +56,7 @@ an `X-Admin-Id` that is written to the audit log.
 | `POST /users/{id}/statement/ask` | `{question}` in plain English; answer + the transfer ids behind it |
 | `GET /admin/transfers?status=held` | Review queue |
 | `POST /admin/transfers/{id}/release` / `reject` / `reverse` | Release or reject a held transfer; reverse a completed one with a new reversal transfer. A release that finds the money short or a wallet frozen returns 422 and the transfer **stays held** |
-| `POST /admin/reconciliation/run`, `GET /admin/reconciliation/runs/{id}` | Run the nightly checks now (409 `JOB_ALREADY_RUNNING` while another run is in progress); read a report |
+| `POST /admin/reconciliation/run`, `GET /admin/reconciliation/runs/{id}` | Accept checks with 202 `{id, status: "running"}` (409 `JOB_ALREADY_RUNNING` while busy); GET returns 200 with report and mismatches |
 | `POST /admin/risk-flags/explain`, `GET /admin/risk-flags` | Run the LLM explanation step now; list flags with labels |
 | `POST /admin/users/{id}/kyc` | Set KYC status |
 
@@ -90,8 +90,10 @@ c -i localhost:8000/transfers -X POST $H -H X-User-Id:1 -H "$KEY" -d '{"from_wal
 c localhost:8000/transfers -X POST $H -H X-User-Id:1 -H "$(K)" -d '{"from_wallet_id":4,"to_wallet_id":5,"amount":6000000}'
 c "localhost:8000/admin/transfers?status=held" $ADMIN
 c localhost:8000/admin/transfers/4/release -X POST $ADMIN -H "$(K)"
-# 4. one reconciliation run
+# 4. one reconciliation run: 202 returns a run id, then poll its report
 c localhost:8000/admin/reconciliation/run -X POST $ADMIN -H "$(K)"
+# Substitute the returned run id; repeat GET until status is passed, failed, or error.
+c localhost:8000/admin/reconciliation/runs/1 $ADMIN
 # 5. one Q&A answer
 c localhost:8000/users/1/statement/ask -X POST $H -H X-User-Id:1 -H "$(K)" -d '{"question":"How much did I send to Rahul this month?"}'
 ```
@@ -186,7 +188,11 @@ trail (`status_matches_history`). It writes one `reconciliation_runs` row per ru
 `SELECT ... FOR UPDATE NOWAIT` ensures one run at a time (a second run exits; the API returns 409), and within one
 process a second run is refused before it even connects. A run uses two dedicated connections of its own, never the
 request pool, so concurrent requests cannot deadlock the pool waiting on each other. The worker runs it nightly at
-02:00 IST, and `POST /admin/reconciliation/run` runs it on demand.
+02:00 IST. `POST /admin/reconciliation/run` inserts a visible `running` row and returns 202
+`{id, status: "running"}`; a referenced asyncio task runs the checks, records `error` if it raises, and releases
+the lock when finished. Poll `GET /admin/reconciliation/runs/{id}` (200) for the report and mismatches.
+An idempotent replay returns the original 202 and id even after completion. Graceful API shutdown awaits accepted jobs;
+a process crash can leave a `running` row (there is no durable job queue or automatic recovery).
 
 In the acceptance test (10,000 seeded transfers; one entry's amount changed, one credit deleted, one stored balance
 changed) the report names exactly the transfers and accounts behind those three corruptions and nothing else. A

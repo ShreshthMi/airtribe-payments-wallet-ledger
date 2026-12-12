@@ -31,6 +31,7 @@ Id = Annotated[int, Path(ge=1, le=INT64_MAX)]
 async def lifespan(app: FastAPI):
     await db.init_pool()
     yield
+    await reconciliation.shutdown()
     await db.close_pool()
 
 
@@ -470,14 +471,14 @@ async def admin_reverse(transfer_id: Id, body: AdminReason, request: Request,
                                 lambda conn: ledger.reverse(conn, transfer_id=transfer_id, admin=who, reason=body.reason))
 
 
-@app.post("/admin/reconciliation/run")
+@app.post("/admin/reconciliation/run", status_code=202)
 async def admin_run_reconciliation(request: Request, x_admin_token: str | None = Header(None),
                                    x_admin_id: str | None = Header(None)):
     who = admin(x_admin_token, x_admin_id)
 
     async def job():
         try:
-            return 200, await reconciliation.run(f"admin:{who}")
+            return 202, await reconciliation.start(f"admin:{who}")
         except reconciliation.JobAlreadyRunning:
             raise ApiError(409, "JOB_ALREADY_RUNNING", "A reconciliation run is already in progress") from None
 

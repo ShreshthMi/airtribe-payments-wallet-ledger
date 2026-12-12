@@ -66,7 +66,16 @@ async def main() -> int:
     async with httpx.AsyncClient(base_url=a.base_url, timeout=60, limits=limits) as c:
         for run in range(1, a.runs + 1):
             await one_run(c, run)
-        rec = (await c.post("/admin/reconciliation/run", headers={**ADMIN, **k()})).json()
+        accepted = await c.post("/admin/reconciliation/run", headers={**ADMIN, **k()})
+        assert accepted.status_code == 202, accepted.text
+        rec = accepted.json()
+        deadline = time.monotonic() + 60
+        while rec["status"] == "running":
+            assert time.monotonic() < deadline, rec
+            await asyncio.sleep(0.05)
+            report = await c.get(f"/admin/reconciliation/runs/{rec['id']}", headers=ADMIN)
+            assert report.status_code == 200, report.text
+            rec = report.json()
         assert rec["status"] == "passed", rec
         print(f"reconciliation run {rec['id']}: passed, {rec['entries_scanned']} entries, 0 mismatches")
     return 0

@@ -161,12 +161,13 @@ async def test_64_concurrent_reconciliation_runs_do_not_wedge_the_pool(client, p
     responses = await asyncio.wait_for(asyncio.gather(*[run_once() for _ in range(64)]), timeout=60)
     elapsed = time.perf_counter() - t0
     codes = Counter(r.status_code for r in responses)
-    assert set(codes) <= {200, 409, 503}, codes
-    assert codes[200] >= 1, codes
-    assert all(r.json()["code"] in ("JOB_ALREADY_RUNNING", "SERVICE_BUSY") for r in responses if r.status_code != 200)
+    assert set(codes) <= {202, 409, 503}, codes
+    assert codes[202] >= 1, codes
+    assert all(r.json()["code"] in ("JOB_ALREADY_RUNNING", "SERVICE_BUSY") for r in responses if r.status_code != 202)
     assert elapsed < 30, elapsed
 
     assert (await client.get("/health")).status_code == 200
+    await reconciliation.shutdown()
     assert await idle_in_transaction(pool) == 0
 
 
@@ -180,13 +181,14 @@ async def test_job_already_running_is_not_replayed(client, pool):
     assert busy.status_code == 409 and busy.json()["code"] == "JOB_ALREADY_RUNNING"
 
     again = await client.post("/admin/reconciliation/run", headers={**ADMIN_HEADERS, **k})
-    assert again.status_code == 200, again.text
+    assert again.status_code == 202, again.text
     assert "Idempotent-Replayed" not in again.headers
-    assert again.json()["status"] in ("passed", "failed")
+    assert again.json()["status"] == "running"
 
     replay = await client.post("/admin/reconciliation/run", headers={**ADMIN_HEADERS, **k})
-    assert replay.status_code == 200 and replay.headers["Idempotent-Replayed"] == "true"
+    assert replay.status_code == 202 and replay.headers["Idempotent-Replayed"] == "true"
     assert replay.content == again.content
+    await reconciliation.shutdown()
 
 
 async def test_business_errors_are_still_replayed(api, pool):

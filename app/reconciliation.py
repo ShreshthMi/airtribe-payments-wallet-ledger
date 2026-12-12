@@ -12,7 +12,9 @@ Concurrency:
     holds a pooled connection must not wait on the pool for two more (that
     deadlocked the pool under 64 concurrent runs).
 """
+import asyncio
 import json
+import logging
 from contextlib import asynccontextmanager
 
 import asyncpg
@@ -119,6 +121,77 @@ CHECKS: dict[str, str] = {
 }
 
 _running_here = False  # one run per process; the job_locks row covers other processes
+_tasks: set[asyncio.Task] = set()
+logger = logging.getLogger(__name__)
+
+
+async def start(triggered_by: str) -> dict:
+    """Accept an HTTP job; dedicated connections and its lock belong to the task."""
+    global _running_here
+    if _running_here:
+        raise JobAlreadyRunning()
+    _running_here = True
+    lock_conn = None
+    conn = None
+    try:
+        lock_conn = await db.connect()
+        await lock_conn.execute("BEGIN")
+        try:
+            await lock_conn.execute(
+                "SELECT id FROM job_locks WHERE job_name = $1 FOR UPDATE NOWAIT", JOB_NAME
+            )
+        except asyncpg.LockNotAvailableError:
+            raise JobAlreadyRunning() from None
+        conn = await db.connect()
+        # Autocommit makes the running report visible before the 202 is returned.
+        run_id = await conn.fetchval(
+            "INSERT INTO reconciliation_runs (triggered_by, status) VALUES ($1, 'running') RETURNING id",
+            triggered_by,
+        )
+        task = asyncio.create_task(_finish(lock_conn, conn, run_id, triggered_by))
+        _tasks.add(task)
+        task.add_done_callback(_tasks.discard)
+        return {"id": run_id, "status": "running"}
+    except BaseException:
+        try:
+            if conn is not None:
+                await conn.close()
+        finally:
+            if lock_conn is not None:
+                await lock_conn.close()  # rolls back and releases a partially acquired lock
+            _running_here = False
+        raise
+
+
+async def _finish(lock_conn, conn, run_id: int, triggered_by: str) -> None:
+    global _running_here
+    try:
+        await _checks(conn, triggered_by, run_id)
+        await lock_conn.execute("UPDATE job_locks SET last_run_at = now() WHERE job_name = $1", JOB_NAME)
+    except BaseException as exc:
+        # Includes cancellation at orderly shutdown and errors outside _checks.
+        if conn.is_in_transaction():
+            await conn.execute("ROLLBACK")
+        await lock_conn.execute(
+            "UPDATE reconciliation_runs SET status = 'error', finished_at = clock_timestamp(), error = $2 WHERE id = $1",
+            run_id, repr(exc),
+        )
+        logger.exception("Reconciliation run %s failed", run_id)
+    finally:
+        try:
+            await lock_conn.execute("COMMIT")
+        finally:
+            try:
+                await conn.close()
+            finally:
+                await lock_conn.close()
+                _running_here = False
+
+
+async def shutdown() -> None:
+    """Finish accepted jobs during graceful API shutdown before the pool closes."""
+    if _tasks:
+        await asyncio.gather(*list(_tasks))
 
 
 @asynccontextmanager
@@ -168,11 +241,12 @@ async def _run(triggered_by: str, pool: asyncpg.Pool | None) -> dict:
                 await lock_conn.execute("ROLLBACK")
 
 
-async def _checks(conn: asyncpg.Connection, triggered_by: str) -> int:
-    run_id = await conn.fetchval(
-        "INSERT INTO reconciliation_runs (triggered_by, status) VALUES ($1, 'running') RETURNING id",
-        triggered_by,
-    )
+async def _checks(conn: asyncpg.Connection, triggered_by: str, run_id: int | None = None) -> int:
+    if run_id is None:
+        run_id = await conn.fetchval(
+            "INSERT INTO reconciliation_runs (triggered_by, status) VALUES ($1, 'running') RETURNING id",
+            triggered_by,
+        )
     counts: dict[str, int] = {}
     try:
         # --- all checks in one snapshot -----------------------------------------
