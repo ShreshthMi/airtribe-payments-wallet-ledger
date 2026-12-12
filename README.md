@@ -46,15 +46,17 @@ an `X-Admin-Id` that is written to the audit log.
 | `GET /users/{id}` | Fetch your profile |
 | `POST /users/{id}/wallets` | Open a wallet `{name}` (e.g. `main`, `savings`) |
 | `GET /users/{id}/wallets` | List your wallets with balances |
-| `POST /wallets/{id}/topup` | Top up `{amount}` (cash-in -> wallet) |
+| `POST /transfers/topup` | Top up `{wallet_id, amount}`; alias `POST /wallets/{id}/topup` with `{amount}` |
 | `POST /transfers` | Send money `{from_wallet_id, to_wallet_id, amount, note?}`; 201 completed, 202 held for review |
-| `POST /wallets/{id}/withdraw` | Withdraw `{amount}` (wallet -> cash-out, plus a Rs 5 fee transfer to fee revenue) |
+| `POST /transfers/withdraw` | Withdraw `{wallet_id, amount}`, plus a Rs 5 fee; alias `POST /wallets/{id}/withdraw` with `{amount}` |
 | `GET /wallets/{id}/balance` | Current balance |
 | `GET /wallets/{id}/statement?limit=&offset=` or `?limit=&cursor=` | Entries newest first (`ORDER BY created_at DESC, id DESC`); every page returns `next_cursor` |
 | `GET /transfers/{id}` | Transfer with its ledger entries. The sender and admins also see its risk flags and the full status history (who changed it and why); the receiver sees only each status and when |
 | `POST /transfers/{id}/cancel` | The sender withdraws their own held transfer (it becomes `rejected`; no money had moved) |
 | `POST /users/{id}/statement/ask` | `{question}` in plain English; answer + the transfer ids behind it |
-| `GET /admin/transfers?status=held` | Review queue |
+| `GET /admin/risk/queue` | Admin queue: held and completed flagged transfers, with their flags; old filtered views `/admin/transfers?status=held` and `/admin/risk-flags` remain available |
+| `POST /admin/risk/{id}/decision` | Admin-only `{decision: "release"\|"reverse"\|"reject", reason?}`; release posts held money; reverse/reject rejects a held transfer without posting |
+| `POST /transfers/{id}/reverse` | Operator action with admin auth: reverse a completed transfer; alias `/admin/transfers/{id}/reverse` |
 | `POST /admin/transfers/{id}/release` / `reject` / `reverse` | Release or reject a held transfer; reverse a completed one with a new reversal transfer. A release that finds the money short or a wallet frozen returns 422 and the transfer **stays held** |
 | `POST /admin/reconciliation/run`, `GET /admin/reconciliation/runs/{id}` | Accept checks with 202 `{id, status: "running"}` (409 `JOB_ALREADY_RUNNING` while busy); GET returns 200 with report and mismatches |
 | `POST /admin/risk-flags/explain`, `GET /admin/risk-flags` | Run the LLM explanation step now; list flags with labels |

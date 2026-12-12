@@ -139,6 +139,10 @@ class Amount(Strict):
     amount: StrictInt = Field(gt=0, le=MAX_AMOUNT)
 
 
+class WalletAmount(Amount):
+    wallet_id: StrictInt = Field(ge=1, le=INT64_MAX)
+
+
 class CreateTransfer(Strict):
     from_wallet_id: StrictInt = Field(ge=1, le=INT64_MAX)
     to_wallet_id: StrictInt = Field(ge=1, le=INT64_MAX)
@@ -148,6 +152,10 @@ class CreateTransfer(Strict):
 
 class AdminReason(Strict):
     reason: str | None = Field(default=None, max_length=280)
+
+
+class RiskDecision(AdminReason):
+    decision: str = Field(pattern="^(release|reverse|reject)$")
 
 
 class Question(Strict):
@@ -352,6 +360,17 @@ async def withdraw(wallet_id: Id, body: Amount, request: Request, x_user_id: str
     )
 
 
+@app.post("/transfers/topup", status_code=201)
+async def transfer_topup(body: WalletAmount, request: Request, x_user_id: str | None = Header(None)):
+    # Preserve wallet_id in the canonical body used by the existing handler.
+    return await topup(body.wallet_id, body, request, x_user_id)
+
+
+@app.post("/transfers/withdraw", status_code=201)
+async def transfer_withdraw(body: WalletAmount, request: Request, x_user_id: str | None = Header(None)):
+    return await withdraw(body.wallet_id, body, request, x_user_id)
+
+
 @app.post("/transfers", status_code=201)
 async def create_transfer(body: CreateTransfer, request: Request, x_user_id: str | None = Header(None)):
     user_id = caller(x_user_id)
@@ -464,11 +483,46 @@ async def admin_reject(transfer_id: Id, body: AdminReason, request: Request,
 
 
 @app.post("/admin/transfers/{transfer_id}/reverse", status_code=201)
+@app.post("/transfers/{transfer_id}/reverse", status_code=201)
 async def admin_reverse(transfer_id: Id, body: AdminReason, request: Request,
                         x_admin_token: str | None = Header(None), x_admin_id: str | None = Header(None)):
     who = admin(x_admin_token, x_admin_id)
     return await run_idempotent(request, None, body.model_dump(),
                                 lambda conn: ledger.reverse(conn, transfer_id=transfer_id, admin=who, reason=body.reason))
+
+
+@app.get("/admin/risk/queue")
+async def admin_risk_queue(limit: int = Query(50, ge=1, le=200),
+                           x_admin_token: str | None = Header(None), x_admin_id: str | None = Header(None)):
+    admin(x_admin_token, x_admin_id)
+    async with db.acquire() as conn:
+        rows = await conn.fetch(
+            """SELECT t.id, t.type, t.status, t.amount, t.from_account_id, t.to_account_id, t.note, t.created_at,
+                      COALESCE(jsonb_agg(jsonb_build_object(
+                          'id', f.id, 'rule', r.code, 'action', f.action, 'details', f.details,
+                          'llm_label', f.llm_label, 'llm_explanation', f.llm_explanation) ORDER BY f.id)
+                          FILTER (WHERE f.id IS NOT NULL), '[]'::jsonb) AS risk_flags
+                 FROM transfers t
+                 LEFT JOIN risk_flags f ON f.transfer_id = t.id
+                 LEFT JOIN risk_rules r ON r.id = f.risk_rule_id
+                WHERE t.status = 'held'
+                   OR (t.status = 'completed' AND EXISTS (
+                       SELECT 1 FROM risk_flags allowed WHERE allowed.transfer_id = t.id AND allowed.action = 'flag'))
+                GROUP BY t.id ORDER BY t.created_at, t.id LIMIT $1""", limit,
+        )
+    return {"transfers": [json.loads(json.dumps(dict(r), default=str)) for r in rows]}
+
+
+@app.post("/admin/risk/{transfer_id}/decision")
+async def admin_risk_decision(transfer_id: Id, body: RiskDecision, request: Request,
+                              x_admin_token: str | None = Header(None), x_admin_id: str | None = Header(None)):
+    who = admin(x_admin_token, x_admin_id)
+    if body.decision == "release":
+        handler = lambda conn: ledger.release_held(conn, transfer_id=transfer_id, admin=who, reason=body.reason)
+    else:
+        # A held transfer posted no money: "reverse" means reject, not a reversal posting.
+        handler = lambda conn: ledger.reject_held(conn, transfer_id=transfer_id, admin=who, reason=body.reason)
+    return await run_idempotent(request, None, body.model_dump(), handler)
 
 
 @app.post("/admin/reconciliation/run", status_code=202)

@@ -308,7 +308,8 @@ async def _lock_transfer(conn: asyncpg.Connection, transfer_id: int) -> asyncpg.
     return row
 
 
-async def release_held(conn: asyncpg.Connection, *, transfer_id: int, admin: str) -> tuple[int, dict, int]:
+async def release_held(conn: asyncpg.Connection, *, transfer_id: int, admin: str,
+                       reason: str | None = None) -> tuple[int, dict, int]:
     t = await _lock_transfer(conn, transfer_id)
     if t["status"] != "held":
         raise ApiError(409, "INVALID_STATUS_TRANSITION", f"Transfer {transfer_id} is {t['status']}, not held")
@@ -328,7 +329,7 @@ async def release_held(conn: asyncpg.Connection, *, transfer_id: int, admin: str
     # new key succeeds. Rejecting stays an explicit decision: admin /reject or sender /cancel.
     check_funds(locked, legs + fee_legs)
 
-    await change_status(conn, transfer_id, "held", "completed", f"admin:{admin}", "released after review")
+    await change_status(conn, transfer_id, "held", "completed", f"admin:{admin}", reason or "released after review")
     await post_entries(conn, transfer_id, legs)
     if fee_legs:
         fee_id = await insert_transfer(
