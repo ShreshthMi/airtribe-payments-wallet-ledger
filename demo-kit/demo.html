@@ -1,0 +1,307 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Wallet ledger — demo flow (raw footage, silent)</title>
+<style>
+  * { box-sizing: border-box; }
+  html, body { margin: 0; width: 1280px; height: 720px; overflow: hidden;
+    background: #0e1116; color: #e6edf3; font-family: "DejaVu Sans", "Liberation Sans", Arial, sans-serif; }
+  .mono, pre { font-family: "DejaVu Sans Mono", "Liberation Mono", monospace; }
+  #card { position: absolute; inset: 0; display: flex; flex-direction: column; justify-content: center;
+    align-items: center; text-align: center; padding: 60px; }
+  #card h1 { font-size: 40px; margin: 0 0 22px; font-weight: 700; }
+  #card p { font-size: 22px; color: #9aa7b4; margin: 6px 0; }
+  #card .small { font-size: 18px; color: #7d8a97; margin-top: 26px; }
+  #stage { position: absolute; inset: 0; display: none; flex-direction: column; }
+  header { padding: 14px 26px 10px; border-bottom: 1px solid #263040; height: 92px; }
+  header .row { display: flex; align-items: baseline; gap: 16px; }
+  #stepno { font-size: 17px; color: #7ee787; font-weight: 700; white-space: nowrap; }
+  #title { font-size: 27px; margin: 0; font-weight: 700; }
+  #sub { font-size: 17px; color: #9aa7b4; margin: 6px 0 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  main { flex: 1; display: flex; gap: 16px; padding: 14px 22px 10px; min-height: 0; }
+  section { background: #161b22; border: 1px solid #263040; border-radius: 8px; padding: 10px 14px; min-height: 0;
+    display: flex; flex-direction: column; }
+  .req { width: 590px; flex: none; }
+  .res { flex: 1; min-width: 0; }
+  .label { font-size: 13px; letter-spacing: 2px; color: #7d8a97; font-weight: 700; margin-bottom: 6px; }
+  pre { margin: 0; font-size: 15px; line-height: 21px; white-space: pre-wrap; word-break: normal; overflow-wrap: anywhere; }
+  #req { color: #d2dae2; }
+  #req .m { color: #ffa657; font-weight: 700; } #req .h { color: #79c0ff; } #req .u { color: #e6edf3; font-weight: 700; }
+  #statusline { display: flex; align-items: center; gap: 12px; margin-bottom: 6px; min-height: 34px; }
+  .badge { font-size: 20px; font-weight: 700; padding: 3px 12px; border-radius: 6px; font-family: "DejaVu Sans Mono", monospace; }
+  .ok { background: #1f6f3a; color: #fff; } .held { background: #9a6700; color: #fff; } .err { background: #b62324; color: #fff; }
+  .pending { background: #30363d; color: #c9d1d9; }
+  #hdrs { font-size: 14px; line-height: 22px; color: #9aa7b4; margin-bottom: 6px; }
+  #hdrs .hl { background: #f2cc60; color: #111; padding: 1px 6px; border-radius: 4px; font-weight: 700; }
+  #note { font-size: 15px; color: #f2cc60; margin-bottom: 6px; min-height: 0; }
+  #resbox { flex: 1; overflow: hidden; position: relative; min-height: 0; }
+  #res .k { color: #79c0ff; } #res .s { color: #a5d6ff; } #res .n { color: #ffa657; } #res .b { color: #ff7b72; } #res .z { color: #8b949e; }
+  #res .s.hot, #res .n.hot { background: #3d2f00; }
+  footer { height: 34px; padding: 6px 26px; font-size: 14px; color: #7d8a97; border-top: 1px solid #263040;
+    white-space: nowrap; overflow: hidden; }
+  footer b { color: #c9d1d9; font-weight: 600; }
+  #summary { width: 100%; max-width: 980px; border-collapse: collapse; font-size: 17px; margin-top: 10px; text-align: left; }
+  #summary td { padding: 3px 10px; border-bottom: 1px solid #263040; }
+  #summary td.c { font-family: "DejaVu Sans Mono", monospace; font-weight: 700; width: 80px; }
+</style>
+</head>
+<body>
+<div id="card">
+  <h1>Wallet ledger — demo flow (raw footage, silent)</h1>
+  <p>Real HTTP requests to the running API at http://localhost:8000</p>
+  <p>Real status codes, headers and JSON bodies. Nothing mocked or edited.</p>
+  <p class="small" id="cardmeta"></p>
+</div>
+<div id="stage">
+  <header>
+    <div class="row"><span id="stepno"></span><h1 id="title"></h1></div>
+    <p id="sub"></p>
+  </header>
+  <main>
+    <section class="req"><div class="label">REQUEST</div><pre id="req"></pre></section>
+    <section class="res"><div class="label">RESPONSE</div>
+      <div id="statusline"><span id="badge" class="badge pending"></span><span id="took" style="color:#7d8a97;font-size:14px"></span></div>
+      <div id="hdrs" class="mono"></div>
+      <div id="note"></div>
+      <div id="resbox"><pre id="res"></pre></div>
+    </section>
+  </main>
+  <footer id="foot"></footer>
+</div>
+<script>
+const BASE_SHOWN = "localhost:8000";
+const ADMIN = { "X-Admin-Token": "dev-admin-token", "X-Admin-Id": "demo" };
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+const uuid = () => crypto.randomUUID();
+const esc = s => String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+const rupees = p => "₹" + (p / 100).toLocaleString("en-IN");
+window.__log = [];
+window.__done = false;
+
+const S = {};   // ids learned from real responses
+const suffix = Date.now().toString().slice(-7);
+
+function highlightJSON(text, hot) {
+  // syntax colouring only; the text itself is exactly JSON.stringify(parsed, null, 2)
+  return esc(text).replace(/("(?:\\.|[^"\\])*")(\s*:)?|\b(true|false)\b|\bnull\b|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?/g,
+    (m, str, colon, bool) => {
+      if (str) {
+        if (colon) return `<span class="k">${str}</span>${colon}`;
+        const isHot = hot && hot.some(h => str === `"${h}"`);
+        return `<span class="s${isHot ? " hot" : ""}">${str}</span>`;
+      }
+      if (bool) return `<span class="b">${m}</span>`;
+      if (m === "null") return `<span class="z">${m}</span>`;
+      return `<span class="n">${m}</span>`;
+    });
+}
+
+function curlText(method, path, headers, body) {
+  let lines = [`<span class="m">curl -i -X ${method}</span> <span class="u">${esc(BASE_SHOWN + path)}</span>`];
+  for (const [k, v] of Object.entries(headers)) lines.push(`  -H <span class="h">'${esc(k)}: ${esc(v)}'</span>`);
+  if (body !== undefined) {
+    const pretty = JSON.stringify(body, null, 2).split("\n").map((l, i) => (i ? "      " : "") + l).join("\n");
+    lines.push(`  -d '${esc(pretty)}'`);
+  }
+  return lines.join(" \\\n");
+}
+
+function footer() {
+  const parts = [];
+  if (S.asha) parts.push(`Asha: user <b>#${S.asha}</b>${S.ashaW ? `, wallet <b>#${S.ashaW}</b>` : ""}`);
+  if (S.rahul) parts.push(`Rahul: user <b>#${S.rahul}</b>${S.rahulW ? `, wallet <b>#${S.rahulW}</b>` : ""}`);
+  parts.push("amounts are integer paise (100 paise = ₹1)");
+  document.getElementById("foot").innerHTML = parts.join(" &nbsp;·&nbsp; ");
+}
+
+async function autoscroll() {
+  const box = document.getElementById("resbox");
+  const over = box.scrollHeight - box.clientHeight;
+  if (over <= 4) return 0;
+  await sleep(1800);
+  const dur = Math.max(2500, over * 22);   // ~45 px/s, readable
+  const t0 = performance.now();
+  await new Promise(res => {
+    function f(now) {
+      const p = Math.min(1, (now - t0) / dur);
+      box.scrollTop = over * p;
+      p < 1 ? requestAnimationFrame(f) : res();
+    }
+    requestAnimationFrame(f);
+  });
+  await sleep(1500);
+  return dur + 3300;
+}
+
+let stepIdx = 0;
+const TOTAL = 18;
+
+async function step({ title, sub, method, path, headers = {}, body, hot, note, expect, hold = 5000 }) {
+  stepIdx++;
+  const sendHeaders = { ...headers };
+  if (body !== undefined) sendHeaders["Content-Type"] = "application/json";
+  document.getElementById("stepno").textContent = `Step ${stepIdx}/${TOTAL}`;
+  document.getElementById("title").textContent = title;
+  document.getElementById("sub").textContent = sub || "";
+  document.getElementById("req").innerHTML = curlText(method, path, sendHeaders, body);
+  const badge = document.getElementById("badge");
+  badge.className = "badge pending"; badge.textContent = "sending…";
+  document.getElementById("took").textContent = "";
+  document.getElementById("hdrs").innerHTML = "";
+  document.getElementById("note").textContent = "";
+  document.getElementById("res").innerHTML = "";
+  document.getElementById("resbox").scrollTop = 0;
+  footer();
+  const startedAt = performance.timeOrigin + performance.now();
+  await sleep(1300);
+
+  const t0 = performance.now();
+  const r = await fetch("/api" + path, {
+    method, headers: sendHeaders, body: body === undefined ? undefined : JSON.stringify(body)
+  });
+  const raw = await r.text();
+  const ms = Math.round(performance.now() - t0);
+  let parsed = null; try { parsed = JSON.parse(raw); } catch (e) {}
+
+  badge.textContent = `HTTP ${r.status}`;
+  badge.className = "badge " + (r.status === 202 ? "held" : r.status < 300 ? "ok" : "err");
+  document.getElementById("took").textContent = `${r.statusText || ""}  ·  ${ms} ms`;
+  const shown = [];
+  const ct = r.headers.get("content-type"); if (ct) shown.push(`content-type: ${esc(ct)}`);
+  const rid = r.headers.get("x-request-id"); if (rid) shown.push(`x-request-id: ${esc(rid)}`);
+  const rep = r.headers.get("idempotent-replayed");
+  if (rep !== null) shown.push(`<span class="hl">idempotent-replayed: ${esc(rep)}</span>`);
+  document.getElementById("hdrs").innerHTML = shown.join("<br>");
+  document.getElementById("res").innerHTML = parsed !== null ? highlightJSON(JSON.stringify(parsed, null, 2), hot) : esc(raw);
+  const noteText = note ? note(parsed, raw, r) : "";
+  document.getElementById("note").textContent = noteText || "";
+  footer();
+
+  window.__log.push({ step: stepIdx, title, method, path, headers: sendHeaders, body, status: r.status,
+    replayed: rep, expect, startedAt, ms, note: noteText || "", response: parsed !== null ? parsed : raw });
+  const scrolled = await autoscroll();
+  await sleep(Math.max(1500, hold - scrolled));
+  return { status: r.status, json: parsed, raw };
+}
+
+async function run() {
+  const now = new Date();
+  document.getElementById("cardmeta").textContent =
+    "Recorded " + now.toISOString().replace("T", " ").slice(0, 19) + " UTC  ·  follows the README's five-minute demo script";
+  window.__log.push({ step: 0, title: "Title card", startedAt: performance.timeOrigin + performance.now() });
+  await sleep(5000);
+  document.getElementById("card").style.display = "none";
+  document.getElementById("stage").style.display = "flex";
+
+  let r;
+  // ---- setup: users and wallets
+  r = await step({ title: "Create user Asha", sub: "POST /users — every POST carries a fresh Idempotency-Key (UUID)",
+    method: "POST", path: "/users", headers: { "Idempotency-Key": uuid() },
+    body: { name: "Asha Verma", email: `asha.${suffix}@demo.in`, phone: `+9198${suffix.padStart(8, "0")}` }, expect: 201 });
+  S.asha = r.json.id;
+  r = await step({ title: "Create user Rahul", sub: "Second user, the payee",
+    method: "POST", path: "/users", headers: { "Idempotency-Key": uuid() },
+    body: { name: "Rahul Sharma", email: `rahul.${suffix}@demo.in`, phone: `+9197${suffix.padStart(8, "0")}` }, expect: 201 });
+  S.rahul = r.json.id;
+  r = await step({ title: "Open Asha's wallet", sub: "X-User-Id identifies the caller; wallet starts at balance 0",
+    method: "POST", path: `/users/${S.asha}/wallets`, headers: { "X-User-Id": String(S.asha), "Idempotency-Key": uuid() },
+    body: { name: "main" }, expect: 201 });
+  S.ashaW = r.json.id;
+  r = await step({ title: "Open Rahul's wallet", sub: "Same call for the second user",
+    method: "POST", path: `/users/${S.rahul}/wallets`, headers: { "X-User-Id": String(S.rahul), "Idempotency-Key": uuid() },
+    body: { name: "main" }, expect: 201 });
+  S.rahulW = r.json.id;
+
+  // ---- top-up
+  await step({ title: "Top up Asha's wallet with ₹1,00,000", sub: "10,000,000 paise: cash-in system account → Asha's wallet (double entry)",
+    method: "POST", path: `/wallets/${S.ashaW}/topup`, headers: { "X-User-Id": String(S.asha), "Idempotency-Key": uuid() },
+    body: { amount: 10000000 }, expect: 201, hot: ["completed"] });
+
+  // ---- 1. one transfer end to end
+  r = await step({ title: "Peer transfer: Asha → Rahul, ₹500 \"dinner\"", sub: "Below every risk threshold → 201 completed",
+    method: "POST", path: "/transfers", headers: { "X-User-Id": String(S.asha), "Idempotency-Key": uuid() },
+    body: { from_wallet_id: S.ashaW, to_wallet_id: S.rahulW, amount: 50000, note: "dinner" }, expect: 201, hot: ["completed"] });
+  S.t1 = r.json.id;
+  await step({ title: `Read transfer #${S.t1}`, sub: "Ledger entries (one debit, one credit), risk flags and status history",
+    method: "GET", path: `/transfers/${S.t1}`, headers: { "X-User-Id": String(S.asha) }, expect: 200, hold: 6000 });
+
+  // ---- 2. idempotent retry
+  const KEY = uuid();
+  const t2body = { from_wallet_id: S.ashaW, to_wallet_id: S.rahulW, amount: 1000 };
+  const first = await step({ title: "Transfer ₹10 with Idempotency-Key K", sub: `K = ${KEY} — first attempt`,
+    method: "POST", path: "/transfers", headers: { "X-User-Id": String(S.asha), "Idempotency-Key": KEY },
+    body: t2body, expect: 201 });
+  await step({ title: "Retry: SAME key K, SAME body", sub: "A client retry. No second transfer; the saved response is replayed",
+    method: "POST", path: "/transfers", headers: { "X-User-Id": String(S.asha), "Idempotency-Key": KEY },
+    body: t2body, expect: 201, hold: 6500,
+    note: (p, raw) => `Body byte-identical to the previous step's response (checked by this page): ${raw === first.raw}` });
+  await step({ title: "SAME key K, DIFFERENT amount (₹99.99)", sub: "Key reuse with a different request body is refused",
+    method: "POST", path: "/transfers", headers: { "X-User-Id": String(S.asha), "Idempotency-Key": KEY },
+    body: { ...t2body, amount: 9999 }, expect: 422, hot: ["IDEMPOTENCY_KEY_REUSED"] });
+
+  // ---- 3. held transfer
+  r = await step({ title: "Large transfer: ₹60,000 Asha → Rahul", sub: "6,000,000 paise ≥ LARGE_AMOUNT threshold → 202 held, no money moves yet",
+    method: "POST", path: "/transfers", headers: { "X-User-Id": String(S.asha), "Idempotency-Key": uuid() },
+    body: { from_wallet_id: S.ashaW, to_wallet_id: S.rahulW, amount: 6000000 }, expect: 202, hold: 6500, hot: ["held", "hold"] });
+  S.held = r.json.id;
+  await step({ title: "Admin review queue", sub: "GET /admin/transfers?status=held (admin token + X-Admin-Id for the audit log)",
+    method: "GET", path: "/admin/transfers?status=held&limit=10", headers: { ...ADMIN }, expect: 200, hold: 6000 });
+  await step({ title: `Admin releases held transfer #${S.held}`, sub: "Locks the wallets, re-checks funds, posts the entries → completed",
+    method: "POST", path: `/admin/transfers/${S.held}/release`, headers: { ...ADMIN, "Idempotency-Key": uuid() },
+    expect: 200, hold: 6500, hot: ["completed"] });
+
+  // ---- statement
+  await step({ title: "Asha's balance", sub: "₹1,00,000 − ₹500 − ₹10 − ₹60,000 should leave ₹39,490",
+    method: "GET", path: `/wallets/${S.ashaW}/balance`, headers: { "X-User-Id": String(S.asha) }, expect: 200,
+    note: p => p && typeof p.balance === "number" ? `balance ${p.balance} paise = ${rupees(p.balance)}` : "" });
+  await step({ title: "Asha's statement (history)", sub: "Entries newest first; cursor pagination via next_cursor",
+    method: "GET", path: `/wallets/${S.ashaW}/statement?limit=5`, headers: { "X-User-Id": String(S.asha) }, expect: 200, hold: 6000 });
+
+  // ---- 4. reconciliation
+  await step({ title: "Run reconciliation now", sub: "Nightly checks on the whole ledger (~100k seeded transfers + this demo) in one REPEATABLE READ txn",
+    method: "POST", path: "/admin/reconciliation/run", headers: { ...ADMIN, "Idempotency-Key": uuid() }, expect: 200,
+    hold: 6500, hot: ["passed"] });
+
+  // ---- 5. Q&A
+  await step({ title: "Ask the statement a question", sub: "Plain English → mock LLM parses it → SQL computes the answer + transfer ids",
+    method: "POST", path: `/users/${S.asha}/statement/ask`, headers: { "X-User-Id": String(S.asha), "Idempotency-Key": uuid() },
+    body: { question: "How much did I send to Rahul this month?" }, expect: 200, hold: 7000 });
+
+  // ---- stampede (captured text, not live)
+  stepIdx++;
+  const stTime = (await (await fetch("/stampede_time.txt")).text()).split("\n")[0];
+  const stOut = await (await fetch("/stampede.txt")).text();
+  document.getElementById("stepno").textContent = `Step ${stepIdx}/${TOTAL}`;
+  document.getElementById("title").textContent = "Concurrency stampede (captured terminal output)";
+  document.getElementById("sub").textContent = `Not a live request: real output of this command, run at ${stTime}, just before this recording`;
+  document.getElementById("req").innerHTML =
+    `<span class="m">$</span> <span class="u">docker compose exec -T api \\\n    python -m scripts.stampede_http --runs 3</span>\n\n` +
+    `# each run: ₹500 in a fresh wallet, then 100 concurrent\n# ₹10 POST /transfers over real HTTP`;
+  document.getElementById("badge").className = "badge ok"; document.getElementById("badge").textContent = "exit 0";
+  document.getElementById("took").textContent = "";
+  document.getElementById("hdrs").innerHTML = "";
+  document.getElementById("note").textContent = "";
+  document.getElementById("res").textContent = stOut;
+  window.__log.push({ step: stepIdx, title: "Concurrency stampede (captured terminal output)", captured: true,
+    startedAt: performance.timeOrigin + performance.now(), output: stOut, ranAt: stTime });
+  await sleep(7000);
+
+  // ---- closing card: the real statuses observed above
+  const rows = window.__log.filter(l => l.status).map(l =>
+    `<tr><td class="c">${l.status}</td><td>${esc(l.step + ". " + l.title)}</td><td class="mono" style="color:#7d8a97">${esc(l.method + " " + l.path.split("?")[0])}</td></tr>`).join("");
+  document.getElementById("stage").style.display = "none";
+  const card = document.getElementById("card");
+  card.style.display = "flex"; card.style.justifyContent = "flex-start"; card.style.paddingTop = "26px";
+  card.innerHTML = `<h1 style="font-size:28px;margin-bottom:4px">End of demo flow — status codes observed</h1><table id="summary">${rows}</table>`;
+  window.__log.push({ step: stepIdx + 1, title: "Closing summary card", startedAt: performance.timeOrigin + performance.now() });
+  await sleep(6000);
+  window.__done = true;
+}
+run().catch(e => {
+  document.getElementById("note").textContent = "PAGE ERROR: " + e;
+  window.__error = String(e); window.__done = true;
+});
+</script>
+</body>
+</html>
