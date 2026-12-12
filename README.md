@@ -17,7 +17,39 @@ a small interface (optional Anthropic provider).
 | EXPLAIN ANALYZE on 1M+ entries, OFFSET vs cursor, index write cost, fraud rule timings | [`docs/performance.md`](docs/performance.md) |
 | Stampede, idempotency, reconciliation and prompt-injection tests (CI) | [`tests/`](tests), [`.github/workflows/ci.yml`](.github/workflows/ci.yml) |
 | Seed script: 1,000 users, 2,000 wallets, 100,000 transfers | [`scripts/seed.py`](scripts/seed.py) |
+| Silent final-code demo video and request/timestamp cue sheet | [`docs/demo/demo.mp4`](docs/demo/demo.mp4), [`cue sheet`](docs/demo/cue_sheet.md) |
 | The money path | [`app/ledger.py`](app/ledger.py) and [`app/idempotency.py`](app/idempotency.py) |
+
+**Demo:** [Watch the silent captioned recording (3:06, 5.6 MB)](docs/demo/demo.mp4) · [request/timestamp cue sheet](docs/demo/cue_sheet.md).
+Recorded against the application at `b29d2fa` on a fresh PostgreSQL 15.20 Compose stack.
+The final commits add only recording artifacts and documentation; requests and responses are real,
+and the Q&A uses the default offline mock LLM.
+
+## Changes after review
+
+* **F1 — transfer integrity:** `40dadb2`, aligned with the brief in `936d86f`: immutable transfer instructions,
+  correct posting accounts, two or more balanced entries, and reconciliation detects tampering.
+* **F2 — held release:** `40dadb2`: insufficient funds or a frozen wallet returns 422 and keeps the transfer held.
+* **F3 — reconciliation pool deadlock:** `40dadb2`: dedicated job connections and a fail-fast job lock;
+  `f50f624` adds the asynchronous HTTP flow and preserves lock lifetime.
+* **F4 — transient idempotency errors:** `40dadb2`: busy/in-progress/5xx responses do not consume the key.
+* **F5 — input errors:** `40dadb2` and `936d86f`: consistent 4xx shapes, int64 bounds, and concurrency regressions.
+* **F6 — nightly work and note provenance:** `40dadb2`, corrected in `936d86f`: independent nightly steps,
+  same-day flags in batches, and labelled inbound notes.
+* **F7 — LLM provider:** `5beeeb9`: official Anthropic SDK behind an interface, tested offline only.
+* **F8 — receiver privacy:** `40dadb2`: receivers cannot read sender risk flags or operator review reasons.
+* **Brief ledger/report alignments:** `936d86f`: two-or-more posting legs, exactly six corruption rows,
+  inflated transfer amounts detected by `transfer_balance`, and int64 statement offsets.
+* **Brief reconciliation contract:** `f50f624`: POST 202 `{id, status: "running"}`, background checks,
+  GET 200 report, replay of the same 202/id, and HTTP stampede polling.
+* **Brief section 9 endpoints:** `6c1bf8c`: transfer top-up/withdraw/reverse and admin queue/decision paths;
+  all earlier routes remain supported.
+* **Part A risk rules:** `d2eee1c`: configured AMOUNT_SPIKE (5×/30 days), strict NEW_PAYEE_LARGE boundary,
+  and the documented VELOCITY conflict.
+* **Performance and limitations:** `cbfccb9`: measured PostgreSQL 15 plans and index write cost,
+  the 2.7 s lock-order stall, and the money-path idempotency 409 explanation.
+* **Optional follow-ups:** `b29d2fa`: rejected KYC cannot withdraw, same-owner moves skip payee/KYC risk rules,
+  and all admin writes require `X-Admin-Id`.
 
 ## Run it
 
@@ -300,7 +332,7 @@ on disk). The bonus cursor version, `WHERE (created_at, id) < ($ts, $id)`, seeks
   always locking the rows the invariant lives on, which every path in `app/ledger.py` does.
 * **System accounts are hot rows.** Every top-up locks `cash_in`, every withdrawal `cash_out` and `fee_revenue`, so those
   operations serialise platform-wide. That is fine at this scale and keeps the books trivially provable; see next steps.
-* **Deferred balance trigger** costs ~35% of raw insert throughput, but makes an unbalanced transfer impossible to
+* **Deferred balance trigger** costs ~40% of raw insert throughput, but makes an unbalanced transfer impossible to
   commit even with a bug in application code.
 * **One-row-at-a-time locking** (a loop of `SELECT ... FOR UPDATE WHERE id = $1`) instead of one
   `WHERE id = ANY(...) ORDER BY id FOR UPDATE`: one extra round trip, but the lock order is explicit in the code.
@@ -311,12 +343,14 @@ on disk). The bonus cursor version, `WHERE (created_at, id) < ($ts, $id)`, seeks
   client: it has not been called live. The Q&A endpoint calls the model inside the
   request's transaction for simplicity; with a real model I would call it before opening the transaction.
 
-## Known limitations (from the review, not fixed yet)
+## Known limitations
 
-An adversarial review found the defects fixed in `tests/test_review_fixes.py`. These items from it are still open:
+### Not done
 
-* **Fraud-rule gaps (F9):** top-ups run no risk rules; nothing sums amounts, so many transfers just under a threshold
-  pass (structuring); a user whose KYC was rejected can still receive. Rejected KYC now blocks withdrawal, and same-owner
+The requested fixes are complete. These limits remain explicit:
+
+* **Fraud-rule gaps (F9):** top-ups run no risk rules; there is no rolling-total structuring rule, so many transfers
+  just under a threshold can pass; a user whose KYC was rejected can still receive. Rejected KYC now blocks withdrawal, and same-owner
   transfers skip the new-payee and unverified-KYC rules.
 * **Lock order (F10):** system accounts (ids 1-3) are locked before user wallets, so a top-up waits on `cash_in`
   behind unrelated work. One slow wallet stalled an unrelated top-up for **2.7 s** in the review.
@@ -329,7 +363,14 @@ An adversarial review found the defects fixed in `tests/test_review_fixes.py`. T
 * **Performance scope:** the statement index was re-measured on PostgreSQL 15.20: 7.07 s with it vs
   6.69 s without it, about **5.7% longer writes** relative to the no-index baseline. The older 1.5%
   estimate and the review's roughly 11% came from different runs; costs depend on workload and hardware.
-* **Real LLM provider (F7):** not exercised end to end (no API key was available).
+* **VELOCITY:** >20 in 60 seconds, flag-and-allow is retained instead of >5 in 10 minutes, hold, because
+  the latter contradicts the required 50-success stampede (see Assumptions).
+* **Idempotency 409:** concurrent money-path duplicates wait on the unique index and replay; they do not
+  normally return the brief's in-progress 409. No key-insert timeout was added because the transactional
+  design commits key and money atomically (see Milestone 3).
+* **Background-job durability:** tasks are retained and awaited at graceful shutdown, but a process crash
+  can leave a `running` reconciliation row; there is no durable queue/recovery worker.
+* **Real LLM provider (F7):** tested offline only; not exercised live because no API key was available.
 
 ## What I would do next
 
@@ -348,10 +389,21 @@ An adversarial review found the defects fixed in `tests/test_review_fixes.py`. T
 
 ## Tests
 
+Verified locally under Docker Compose, Python 3.12 and PostgreSQL 15.20: **130 tests passed**
+(`11.90 s` on the final application code). The final-code HTTP stampede passed **20/20** runs:
+exactly 50 successes and 50 `INSUFFICIENT_FUNDS` each, balance zero, never negative, followed
+by reconciliation with zero mismatches. The default seed was also run successfully (1,000 users,
+2,000 wallets, 100,000 transfers). PR #1 CI has passed both `test` and `compose` on `b29d2fa`;
+the final artifact/documentation head is checked again before handoff.
+
 ```
 tests/test_stampede.py        Rs 500, 100 concurrent Rs 10 transfers, x20; opposite-direction transfers never deadlock
 tests/test_idempotency.py     5 sequential retries, 10 parallel retries, different body -> 422, missing key -> 400, ...
 tests/test_reconciliation.py  10k seeded transfers + 3 corruptions -> exactly those reported; single-run lock; append-only
+tests/test_reconciliation_async.py  202 before checks finish, retained SQL lock, replay, error report and lock release
+tests/test_brief_routes.py    section 9 endpoints, alias behavior, admin auth, complete idempotency bodies
+tests/test_amount_spike.py    no-history, exact boundary, 30-day/status/type filters, config, strict new-payee boundary
+tests/test_final_review.py    same-owner exceptions, admin identity on every write; rejected withdrawals in test_risk.py
 tests/test_review_fixes.py    regressions for the review: mis-posted entries and rewritten transfers refused and reported,
                               64 concurrent reconciliation runs, transient errors not replayed, bad input -> 4xx,
                               explainer batches without an open transaction, receiver privacy on GET /transfers/{id}

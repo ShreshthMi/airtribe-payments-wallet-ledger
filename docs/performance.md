@@ -45,13 +45,18 @@ page). Cursor pages are also stable when new entries arrive, while OFFSET pages 
 
 ## Fraud rules: index used and time added per transfer
 
-| Rule | Index that keeps it fast | Plan / time on 500k transfers |
+Current PostgreSQL 15.20 Compose measurement on 500,000 transfers; 200 warm evaluations under
+source row lock, including asyncpg round trips. Full new plans and timings are appended below.
+
+| Rule | Index that keeps it fast | Time added per transfer |
 |---|---|---|
-| `LARGE_AMOUNT` | none needed (compares the request amount) | 0.001 ms |
-| `NEW_WALLET_LARGE` | none needed (uses the source wallet row already locked `FOR UPDATE`) | 0.003 ms |
-| `VELOCITY` | `transfers_from_created_idx (from_account_id, created_at DESC)` | Index scan, 0.19 ms in EXPLAIN, 0.28 ms per transfer including the round trip |
-| `NEW_PAYEE_LARGE` | `transfers_from_to_idx (from_account_id, to_account_id)` | Index scan, 0.05 ms in EXPLAIN, 0.19 ms per transfer including the round trip |
-| **All rules, including loading `risk_rules`** | | **0.66 ms per transfer** |
+| `LARGE_AMOUNT` | none (compares the request) | <0.001 ms |
+| `UNVERIFIED_KYC_LARGE` | none (already-read KYC) | <0.001 ms |
+| `NEW_WALLET_LARGE` | none (locked source row) | 0.001 ms |
+| `VELOCITY` | `transfers_from_created_idx` | 0.065 ms |
+| `NEW_PAYEE_LARGE` | `transfers_from_to_idx` | 0.033 ms |
+| `AMOUNT_SPIKE` | `transfers_from_created_idx` | 0.093 ms (0.045 ms in EXPLAIN) |
+| **All six, including rule loading** | | **0.237 ms** |
 
 ## The cost of indexes on writes
 
@@ -77,7 +82,7 @@ The incoming transfer index stays present in every variant:
 * Indexes we deliberately did **not** add: `ledger_entries (direction)` (two values, useless), `ledger_entries (created_at)`
   on its own (only the nightly job reads by time, and it scans anyway), and anything on `transfers.note`.
 
-## Full EXPLAIN ANALYZE output
+## Original EXPLAIN ANALYZE output (historical baseline)
 
 
 ### Reconciliation checks
