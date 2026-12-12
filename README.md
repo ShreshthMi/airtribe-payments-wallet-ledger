@@ -221,14 +221,18 @@ count cannot be raced by concurrent transfers from the same wallet.
 
 | Rule | Action | Default threshold | Index that keeps it fast | Time added |
 |---|---|---|---|---|
-| `LARGE_AMOUNT` | hold | >= Rs 50,000 | none (compares the request) | ~0.001 ms |
-| `UNVERIFIED_KYC_LARGE` | hold | >= Rs 10,000 from a user whose KYC is not `verified` | none (KYC status is read with the ownership check) | ~0.001 ms |
-| `NEW_WALLET_LARGE` | hold | >= Rs 20,000 from a wallet opened < 24 h ago | none (uses the locked row) | ~0.003 ms |
-| `VELOCITY` | flag (allow) | > 20 outgoing transfers in 60 s | `transfers (from_account_id, created_at DESC)` | ~0.28 ms |
-| `NEW_PAYEE_LARGE` | flag (allow) | first payment to a payee >= Rs 10,000 | `transfers (from_account_id, to_account_id)` | ~0.19 ms |
+| `LARGE_AMOUNT` | hold | >= Rs 50,000 | none (compares the request) | <0.001 ms |
+| `UNVERIFIED_KYC_LARGE` | hold | >= Rs 10,000 from a user whose KYC is not `verified` | none (KYC status is read with the ownership check) | <0.001 ms |
+| `NEW_WALLET_LARGE` | hold | >= Rs 20,000 from a wallet opened < 24 h ago | none (uses the locked row) | ~0.001 ms |
+| `VELOCITY` | flag (allow) | > 20 outgoing transfers in 60 s | `transfers_from_created_idx` | ~0.065 ms |
+| `NEW_PAYEE_LARGE` | flag (allow) | first payment to a payee > Rs 10,000 | `transfers_from_to_idx` | ~0.033 ms |
 
-The four original rules together add about **0.66 ms** per transfer (measured on 500,000 transfers; the KYC rule, added
-later, runs no query). KYC also has a hard rule outside the risk table: a user whose KYC is `rejected` cannot top up or
+| `AMOUNT_SPIKE` | hold | > 5× the completed outgoing peer/withdrawal average in the last 30 days | `transfers_from_created_idx` | ~0.093 ms |
+
+All six rules, including loading `risk_rules`, add **0.237 ms** per transfer in the current PostgreSQL 15.20
+Compose measurement (500,000 transfers, 200 warm evaluations with the source wallet locked; local timings vary).
+No completed outgoing history means AMOUNT_SPIKE does not fire. It excludes held, rejected, reversed, fee,
+reversal and top-up instructions from the average; thresholds and the 30-day window are table data. KYC also has a hard rule outside the risk table: a user whose KYC is `rejected` cannot top up or
 send money (403 `KYC_REJECTED`) but can still withdraw what they hold. A held transfer is written with
 status `held` and **no ledger entries**; the sender can cancel it (`POST /transfers/{id}/cancel`), and an admin release
 re-locks the accounts, re-checks the balance, and posts the entries (`completed`). If the money is short or either
@@ -268,6 +272,10 @@ on disk). The bonus cursor version, `WHERE (created_at, id) < ($ts, $id)`, seeks
 * Top-ups and withdrawals are simulated (no payment gateway or bank): cash-in and cash-out are system accounts.
 * Withdrawals carry a flat Rs 5 fee from `fee_rules`, recorded as a separate `fee` transfer pointing at the withdrawal.
   Peer transfers are free. Reversing a withdrawal does not refund its fee.
+* **VELOCITY conflict:** the brief asks for >5 outgoing transfers in 10 minutes to be held, but its stampede
+  acceptance case requires exactly 50 of 100 concurrent ₹10 transfers to succeed from one wallet. Holding the
+  sixth would contradict that case. We retain >20 in 60 seconds with flag-and-allow, explicitly differing from
+  the fraud table while preserving the stampede requirement.
 * Fraud rules apply to money leaving a user's wallet (peer transfers and withdrawals), not to top-ups.
 * "Received" in Q&A means money from **other users** (peer transfers in, excluding moves between your own wallets and
   top-ups); "number of transfers" counts every transfer touching any of your wallets once. Dates are IST calendar days,

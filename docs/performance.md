@@ -390,3 +390,39 @@ Execution Time: 0.053 ms
 | VELOCITY | 0.282 |
 | NEW_PAYEE_LARGE | 0.190 |
 | all rules incl. loading risk_rules | 0.655 |
+
+## Review measurement: Part A rules (PostgreSQL 15.20)
+
+2026-12-12, Docker Compose on arm64, Python 3.12, a dedicated seed of 500,000 transfers /
+1,000,000 ledger entries, 1,000 users / 2,000 wallets. Wallet 219, recipient 2;
+200 warm evaluations inside a transaction holding the source row lock. Values rounded to
+0.000 ms mean less than 0.001 ms, not zero cost. No live LLM calls.
+
+### AMOUNT_SPIKE
+
+```text
+Aggregate (actual time=0.028..0.029 rows=1 loops=1)
+  Buffers: shared hit=51
+  ->  Bitmap Heap Scan on transfers (actual time=0.009..0.025 rows=48 loops=1)
+        Recheck Cond: ((from_account_id = '219'::bigint) AND (created_at >= (now() - '720:00:00'::interval)))
+        Filter: ((type = ANY ('{peer_transfer,withdrawal}'::text[])) AND (status = 'completed'::text))
+        Heap Blocks: exact=48
+        Buffers: shared hit=51
+        ->  Bitmap Index Scan on transfers_from_created_idx (actual time=0.005..0.005 rows=48 loops=1)
+              Index Cond: ((from_account_id = '219'::bigint) AND (created_at >= (now() - '720:00:00'::interval)))
+              Buffers: shared hit=3
+Planning:
+  Buffers: shared hit=2
+Planning Time: 0.046 ms
+Execution Time: 0.045 ms
+```
+
+| Rule | ms added per transfer |
+|---|---|
+| LARGE_AMOUNT | 0.000 |
+| NEW_WALLET_LARGE | 0.001 |
+| VELOCITY | 0.065 |
+| NEW_PAYEE_LARGE | 0.033 |
+| UNVERIFIED_KYC_LARGE | 0.000 |
+| AMOUNT_SPIKE | 0.093 |
+| All rules, including risk_rules load | 0.237 |

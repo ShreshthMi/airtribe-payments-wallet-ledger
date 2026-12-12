@@ -7,6 +7,7 @@ Index that keeps each rule fast:
   UNVERIFIED_KYC_LARGE no query (KYC status is read with the ownership check)
   NEW_WALLET_LARGE  no query (uses the source row we already locked FOR UPDATE)
   VELOCITY          transfers_from_created_idx (from_account_id, created_at DESC)
+  AMOUNT_SPIKE      transfers_from_created_idx (from_account_id, created_at DESC)
   NEW_PAYEE_LARGE   transfers_from_to_idx      (from_account_id, to_account_id)
 """
 import time
@@ -16,6 +17,10 @@ from dataclasses import dataclass, field
 import asyncpg
 
 OUTFLOW_TYPES = ("peer_transfer", "withdrawal")
+AMOUNT_SPIKE_SQL = """SELECT avg(amount) FROM transfers
+    WHERE from_account_id = $1 AND status = 'completed'
+      AND created_at >= now() - make_interval(secs => $2)
+      AND type = ANY($3::text[])"""
 
 
 @dataclass
@@ -37,7 +42,7 @@ async def evaluate(
     timings: dict | None = None,
 ) -> list[Fired]:
     rules = await conn.fetch(
-        """SELECT id, code, action, amount_threshold, window_seconds, max_count
+        """SELECT id, code, action, amount_threshold, window_seconds, max_count, amount_multiplier
              FROM risk_rules WHERE is_active ORDER BY id"""
     )
     fired: list[Fired] = []
@@ -73,8 +78,16 @@ async def evaluate(
             if recent + 1 > r["max_count"]:
                 hit = {"count_in_window": recent + 1, "window_seconds": r["window_seconds"], "max_count": r["max_count"]}
 
+        elif r["code"] == "AMOUNT_SPIKE":
+            average = await conn.fetchval(
+                AMOUNT_SPIKE_SQL, source["id"], r["window_seconds"], list(OUTFLOW_TYPES),
+            )
+            if average is not None and amount > average * r["amount_multiplier"]:
+                hit = {"amount": amount, "average_amount_paise": str(average),
+                       "multiplier": r["amount_multiplier"], "window_seconds": r["window_seconds"]}
+
         elif r["code"] == "NEW_PAYEE_LARGE":
-            if transfer_type == "peer_transfer" and amount >= r["amount_threshold"]:
+            if transfer_type == "peer_transfer" and amount > r["amount_threshold"]:
                 paid_before = await conn.fetchval(
                     """SELECT EXISTS (
                            SELECT 1 FROM transfers
